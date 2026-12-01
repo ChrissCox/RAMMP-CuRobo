@@ -65,6 +65,12 @@ PLANNER_DEFAULTS = {
         "spin_deg": 0.0,
         "tip_offset_m": 0.0,
     },
+    # The ground under a base whose height changes (a chair's seat elevation):
+    # `layer` names the layer whose boxes stand on it (the floor), and `frame`
+    # the TF frame whose z = 0 is the ground (base_footprint). The node looks
+    # up planning frame <- frame before every plan and moves that layer's boxes
+    # so their top is on it. None: the layer stays where its file puts it.
+    "ground": None,
 }
 
 

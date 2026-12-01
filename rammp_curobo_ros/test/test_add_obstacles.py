@@ -21,6 +21,8 @@ from rammp_curobo_ros import planner_node  # noqa: E402
 
 
 class _FakePlanner:
+    ground_frame = None  # no `ground` in the planner config
+
     def __init__(self, cfg, cfg_dir, *, urdf_path=None):
         self.base_frame = "arm_mount"
         self.ee_link = "arm_tool_frame"
