@@ -31,6 +31,7 @@ BOX = {
 
 class _Planner:
     joint_names = JOINTS
+    ground_frame = None
 
     def __init__(self, world):
         self._world = world
@@ -52,7 +53,7 @@ def _node(path, world=(BOX,)):
         warnings=warnings,
         _plan_lock=threading.Lock(),
     )
-    for name in ("_log_result", "_log_plan"):
+    for name in ("_log_result", "_log_plan", "_follow_ground"):
         method = getattr(RammpCuroboNode, name)
         setattr(node, name, lambda *a, m=method: m(node, *a))
     return node

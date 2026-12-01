@@ -139,3 +139,21 @@ def tip_to_tool(xyz, wxyz, offset):
         xyz[1] - offset * ax[1],
         xyz[2] - offset * ax[2],
     ]
+
+
+def ground_plane(translation, quat_xyzw):
+    """Where a ground frame's z = 0 plane is, seen from the planning frame.
+
+    translation, quat_xyzw: the ground frame's pose in the planning frame
+    (what a TF lookup planning_frame <- ground_frame returns). Returns
+    (z, tilt_deg): the plane's height straight below (or above) the planning
+    frame's origin, and the angle between the plane's normal and the
+    planning frame's +z."""
+    x, y, z, w = (float(v) for v in quat_xyzw)
+    # the ground frame's z axis in the planning frame: the plane's normal
+    n = (2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y))
+    if not n[2] > 0:
+        raise ValueError("the ground frame's z axis does not point up: %r" % (n,))
+    t = [float(v) for v in translation]
+    height = (n[0] * t[0] + n[1] * t[1] + n[2] * t[2]) / n[2]
+    return height, math.degrees(math.acos(min(1.0, n[2])))

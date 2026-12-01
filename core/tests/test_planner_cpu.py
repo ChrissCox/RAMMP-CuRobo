@@ -723,3 +723,78 @@ def test_a_robot_dir_never_borrows_data_from_the_cwd(
     (cwd / "pushed.yaml").write_text("base_frame: arm_mount\nobstacles: []\n")
     with pytest.raises(FileNotFoundError, match="pushed.yaml"):
         cpu_planner.update_world("pushed.yaml")
+
+
+@pytest.fixture
+def ground_chair(monkeypatch, urdf_level):
+    """The chair fixture with a `ground`, its boot world installed."""
+    monkeypatch.setattr(CuRoboPlanner, "_init_curobo", lambda self, warmup: None)
+    cfg, cfg_dir = load_planner_config(str(DATA / "mebot" / "planner.yaml"))
+    cfg["ground"] = {"layer": "floor", "frame": "base_footprint"}
+    chair = CuRoboPlanner(cfg, cfg_dir, urdf_path=urdf_level)
+    chair._fixed_spheres = np.empty((0, 4))
+    chair._world_cuboids, chair._world_sources = chair._compose(
+        chair.scene, allow_empty=True
+    )
+    _stub_world(chair, monkeypatch)
+    return chair
+
+
+def _floor_top(planner):
+    box = planner._world_cuboids["floor/floor"]
+    return box["pose"][2] + box["dims"][2] / 2 - planner.world_padding
+
+
+def test_set_ground_moves_the_floor_and_nothing_else(ground_chair):
+    before = dict(ground_chair._world_cuboids)
+    assert _floor_top(ground_chair) == pytest.approx(-0.4593)  # the layer file's
+    assert ground_chair.set_ground(-0.6)
+    assert _floor_top(ground_chair) == pytest.approx(-0.6)
+    after = ground_chair._world_cuboids
+    assert {k: v for k, v in after.items() if k != "floor/floor"} == {
+        k: v for k, v in before.items() if k != "floor/floor"
+    }
+    # under the tolerance: cuRobo is sent nothing
+    assert not ground_chair.set_ground(-0.6004)
+
+
+def test_the_ground_holds_through_pushes_adds_and_reset(ground_chair):
+    ground_chair.update_world(str(DATA / "mebot" / "world.yaml"), ignore="person")
+    ground_chair.set_ground(-0.7)
+    # moving the ground keeps what the push left out
+    assert not any(k.startswith("person/") for k in ground_chair._world_cuboids)
+    assert _floor_top(ground_chair) == pytest.approx(-0.7)
+    ground_chair.add_obstacles([_box("mug")])
+    assert _floor_top(ground_chair) == pytest.approx(-0.7)
+    ground_chair.reset()
+    assert _floor_top(ground_chair) == pytest.approx(-0.7)
+
+
+def test_a_ground_reaching_the_arms_base_is_refused_and_the_old_one_kept(
+    ground_chair,
+):
+    ground_chair.set_ground(-0.6)
+    ground_chair._fixed_spheres = np.array([[0.0, 0.0, 0.05, 0.08]])
+    with pytest.raises(ValueError):
+        ground_chair.set_ground(0.0)
+    assert _floor_top(ground_chair) == pytest.approx(-0.6)
+    with pytest.raises(ValueError, match="finite"):
+        ground_chair.set_ground(float("nan"))
+
+
+def test_a_ground_without_a_frame_is_refused(monkeypatch, urdf_level):
+    monkeypatch.setattr(CuRoboPlanner, "_init_curobo", lambda self, warmup: None)
+    cfg, cfg_dir = load_planner_config(str(DATA / "mebot" / "planner.yaml"))
+    cfg["ground"] = {"layer": "floor"}
+    with pytest.raises(ValueError, match="ground"):
+        CuRoboPlanner(cfg, cfg_dir, urdf_path=urdf_level)
+
+
+def test_ground_plane_height_under_the_origin_and_tilt():
+    from rammp_curobo.geometry import euler_deg_to_quat_xyzw, ground_plane
+
+    assert ground_plane([0.6, 0.3, -0.5], [0, 0, 0, 1]) == pytest.approx((-0.5, 0.0))
+    # pitched 10 deg about y: the plane rises towards +x, where its origin is
+    z, tilt = ground_plane([0.6, 0.0, -0.5], euler_deg_to_quat_xyzw([0, 10, 0]))
+    assert tilt == pytest.approx(10.0)
+    assert z == pytest.approx(-0.5 + 0.6 * np.tan(np.radians(10)))

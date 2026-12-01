@@ -14,6 +14,15 @@ that heading to the new version and bumps the five places the number lives.
 
 ### Added
 
+- **The floor follows the chair's height: `ground` in the planner config.**
+  `ground: {layer: floor, frame: base_footprint}` makes the node look up
+  `arm_mount` \<- `base_footprint` before every plan and move the floor layer's
+  boxes so their top is on that frame's z = 0; the rest of the world is
+  untouched (the arm rides on the seat, so the chair and occupant stay put in
+  `arm_mount`). No transform, or a ground tilted more than 2 deg, refuses the
+  plan. In the library, `CuRoboPlanner.set_ground(z)` and
+  `geometry.ground_plane`. The node depends on `tf2_ros`. Off unless
+  configured: MINOR.
 - **`/rammp_curobo/add_obstacles`: boxes into the collision world over ROS, no
   file** (#53). `rammp_arm_interfaces/srv/AddObstacles` carries
   `CollisionBox[]` (name, pose, dims) in `frame_id` `arm_mount`; the boxes join

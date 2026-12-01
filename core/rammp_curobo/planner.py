@@ -125,6 +125,22 @@ class CuRoboPlanner:
             )
         self.tool_spin_deg = float(config["tool"]["spin_deg"])
         self.tool_tip_offset = float(config["tool"]["tip_offset_m"])
+        ground = config.get("ground")
+        if ground is not None and not (
+            isinstance(ground, dict)
+            and set(ground) == {"layer", "frame"}
+            and all(isinstance(v, str) and v for v in ground.values())
+        ):
+            raise ValueError(
+                "planner config 'ground' must be {layer: <layer name>, frame: "
+                "<TF frame>}, got %r" % (ground,)
+            )
+        # The ground layer (the floor) and the TF frame whose z = 0 is the
+        # ground; the caller looks that frame up and passes set_ground() its
+        # height. None until then: the layer stays where its file puts it.
+        self.ground_layer = ground["layer"] if ground else None
+        self.ground_frame = ground["frame"] if ground else None
+        self._ground_z = None
 
         if urdf_path is not None:
             # one error listing every problem, before any file is loaded for
@@ -290,7 +306,7 @@ class CuRoboPlanner:
         """compose_cuboids with this planner's padding, exemptions and cache,
         and its config layers unless `layers` says otherwise. `allow_empty`
         is for construction only (world_empty.yaml): never on a push."""
-        return compose_cuboids(
+        cuboids, sources = compose_cuboids(
             scene,
             padding=self.world_padding,
             ignore=ignore,
@@ -299,6 +315,62 @@ class CuRoboPlanner:
             layers=self._layers if layers is None else layers,
             allow_empty=allow_empty,
         )
+        return self._grounded(cuboids, scene), sources
+
+    def _grounded(self, cuboids, scene):
+        """`cuboids` with the ground layer's boxes raised or lowered together
+        so the layer's top is at the ground set_ground() last gave. Each box
+        is placed from its layer file, not from where it is now, so this can
+        run on a world it already moved. The layer's boxes are taken as
+        level (the floor is one level slab)."""
+        if self._ground_z is None:
+            return cuboids
+        layer = next(
+            (
+                layer
+                for layer in self._layers + list(scene.layers)
+                if layer.name == self.ground_layer
+            ),
+            None,
+        )
+        if layer is None:
+            return cuboids
+        dz = self._ground_z - max(
+            o.position[2] + o.dims[2] / 2 for o in layer.obstacles
+        )
+        out = dict(cuboids)
+        for o in layer.obstacles:
+            key = "%s/%s" % (layer.name, o.name)
+            if key in out:
+                pose = list(out[key]["pose"])
+                pose[2] = o.position[2] + dz
+                out[key] = dict(out[key], pose=pose)
+        return out
+
+    def set_ground(self, z, tolerance=0.001):
+        """Put the ground layer's top at height `z` (metres, in the planning
+        frame) in this world and every later one, update_world, add_obstacles
+        and reset included. The rest of the world stays as it is (an
+        `ignore=` push keeps what it left out). A change under `tolerance`
+        sends cuRobo nothing. Refused, keeping the ground it had, where the
+        moved world is (the floor reaching the arm's base, say). Returns
+        True when cuRobo's world changed."""
+        z = float(z)
+        if not math.isfinite(z):
+            raise ValueError("ground height must be finite, got %r" % z)
+        if self._ground_z is not None and abs(z - self._ground_z) < tolerance:
+            return False
+        before = self._ground_z
+        self._ground_z = z
+        try:
+            cuboids = self._grounded(self._world_cuboids, self._scene)
+            if cuboids == self._world_cuboids:
+                return False  # no ground layer in this world: later ones get z
+            self._install(self._scene, cuboids, self._world_sources)
+        except Exception:
+            self._ground_z = before
+            raise
+        return True
 
     def _joint_independent_spheres(self):
         """The arm's collision spheres that no joint moves, (n, 4): x, y, z

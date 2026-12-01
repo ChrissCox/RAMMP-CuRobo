@@ -12,6 +12,9 @@ Services:
 Subscriptions:
     /reset                            std_msgs/Empty — back to the world
                                       loaded at boot, layers included
+    /tf, /tf_static                   only with the planner config's `ground`:
+                                      the ground's height under arm_mount,
+                                      looked up before every plan
 
 World in, plan out. This node NEVER interacts with the arm: it holds no
 driver, no controller client, no gripper client, and no /joint_states
@@ -46,11 +49,13 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
 from std_msgs.msg import Empty, String
 
 from rammp_curobo import PoseConstraint, ViaPoint
 from rammp_curobo.config import is_example, load_planner_config, resolve_config
 from rammp_curobo.contract import check_robot_dir
+from rammp_curobo.geometry import ground_plane
 from rammp_curobo.urdf_model import write_urdf
 from rammp_arm_interfaces.srv import AddObstacles
 from rammp_curobo_interfaces.action import Blend, PlanToJoints, PlanToPose
@@ -60,6 +65,10 @@ from rammp_curobo_ros.conversions import (
     trajectory_from_msg,
     trajectory_to_msg,
 )
+
+# The floor is moved up and down, never tilted: refuse to plan on a ground
+# further from level than this, in arm_mount.
+GROUND_MAX_TILT_DEG = 2.0
 
 
 def check_start_joints(start_joints, joint_names):
@@ -332,6 +341,19 @@ class RammpCuroboNode(Node):
             )
             self.get_logger().info("logging every plan to %s" % self.plan_log)
         self._model_sub = self._watch_model(model)
+        if self.planner.ground_frame:
+            from tf2_ros import Buffer, TransformListener
+
+            self._tf_buffer = Buffer()
+            self._tf_listener = TransformListener(self._tf_buffer, self)
+            self.get_logger().info(
+                "ground: layer %s follows TF %s <- %s before every plan"
+                % (
+                    self.planner.ground_layer,
+                    self.planner.base_frame,
+                    self.planner.ground_frame,
+                )
+            )
 
         ActionServer(
             self,
@@ -556,6 +578,9 @@ class RammpCuroboNode(Node):
         if not self._plan_lock.acquire(blocking=False):
             return None
         try:
+            why = self._follow_ground()
+            if why is not None:
+                return why
             self.get_logger().info("Planning...")
             start = [float(v) for v in start_joints]
             res = plan_fn(start)
@@ -564,6 +589,32 @@ class RammpCuroboNode(Node):
             return res
         finally:
             self._plan_lock.release()
+
+    def _follow_ground(self):
+        """With the planner config's `ground`: move the ground layer to where
+        TF puts the ground now. Returns why it could not, or None."""
+        frame = self.planner.ground_frame
+        if not frame:
+            return None
+        base = self.planner.base_frame
+        try:
+            tf = self._tf_buffer.lookup_transform(base, frame, Time())
+            t, q = tf.transform.translation, tf.transform.rotation
+            z, tilt = ground_plane([t.x, t.y, t.z], [q.x, q.y, q.z, q.w])
+        except Exception as exc:
+            return "no ground: TF %s <- %s: %s" % (base, frame, exc)
+        if tilt > GROUND_MAX_TILT_DEG:
+            return (
+                "the ground is tilted %.1f deg in %s (TF %s <- %s); the planner "
+                "only moves the floor up and down, and refuses beyond %.0f deg"
+                % (tilt, base, base, frame, GROUND_MAX_TILT_DEG)
+            )
+        try:
+            if self.planner.set_ground(z):
+                self.get_logger().info("ground at z %.3f m in %s" % (z, base))
+        except Exception as exc:
+            return "ground at z %.3f m in %s refused: %s" % (z, base, exc)
+        return None
 
     def _log_result(self, kind, goal, start, res):
         """One plan_log line. Nothing here may fail the plan it records."""

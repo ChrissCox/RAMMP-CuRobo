@@ -28,6 +28,8 @@ FIXTURE = (
 
 
 class _FakePlanner:
+    ground_frame = None  # no `ground` in the planner config
+
     made = []
 
     def __init__(self, cfg, cfg_dir, *, urdf_path=None):
