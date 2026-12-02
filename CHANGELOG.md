@@ -22,6 +22,25 @@ that heading to the new version and bumps the five places the number lives.
   a dim of 0 refuses the call whole. In the library,
   `CuRoboPlanner.add_obstacles(obstacles)`, and
   `geometry.quat_xyzw_to_euler_deg`. New service: MINOR.
+- **`/rammp_curobo/update_scene`: a node's own boxes, set, moved and removed in
+  one request** (#53). `rammp_curobo_interfaces/srv/UpdateScene` (new, with
+  `msg/SceneBox`) carries an `owner` and its boxes: `replace: true` makes them
+  exactly the list sent (none drops them), otherwise each box takes the place
+  of the owner's box of its name and each name in `remove` is dropped. Owned
+  boxes are in the world as `<owner>/<name>`, beside the scene and the layers,
+  and only a request naming their owner changes them: `set_world`,
+  `add_obstacles` and `/reset` leave them in, so a client takes its boxes out
+  itself. A request is applied whole, between plans, or refused whole (an
+  unknown name on a move or remove, a name twice, a bad box, a full cache). The
+  reply gives the owner's `revision`, `world_boxes` of `world_capacity`, and
+  the world by layer and owner. In the library,
+  `CuRoboPlanner.update_scene(owner, boxes, remove, replace)`. Nothing existing
+  changes: without owned boxes every world, reply and log line is what it was;
+  with them, `world_summary` ends ` | owners: fridge 26 (rev 3)` and
+  `world_boxes` lists them with their owner as `layer`. New service and
+  message: MINOR.
+- **`bench/scene_bench.py`**: what a scene costs through a world file against
+  `update_scene`, and whether the two worlds plan alike. Not in the image.
 - **`rammp_curobo_ros` depends on `rammp_arm_interfaces`**, the shared contract
   in rammp-interfaces-ros2, for `AddObstacles`; it serves that service and
   calls nothing of the arm's. `rammp.repos` pins it at v2.2.0 (import into `deps/` with

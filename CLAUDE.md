@@ -85,6 +85,17 @@ plus the gripper services (2026-08-24, issue #6).
   last only until the next push. Safety geometry (the chair, the person)
   belongs in the planner config. Only an `excludable: true` layer may be
   dropped, by `ignore=`, from Python only (no IDL change).
+- Owned boxes (issue #53, `~/update_scene`, `CuRoboPlanner.update_scene`): a
+  client's boxes, keyed `<owner>/<name>`, composed into EVERY world after the
+  layers and changed only by a request naming their owner. `update_world`,
+  `add_obstacles` and `/reset` leave them in, on purpose: a box dropped by
+  someone else's reset is a missing obstacle, a stale one a refused plan that
+  names it. Every change recomposes the world in Python (`compose_cuboids`,
+  all its guards) and writes cuRobo's cache whole. Do NOT patch the cache in
+  place (`update_obstacle_pose`, `add_obb`, `enable_obstacle`): it is no
+  faster (0.13 ms a box against 0.25 ms for all 49), cannot remove a box, and
+  skips the guards. With no owned boxes, every world and reply is byte-for-byte
+  what it was (`test_without_owned_boxes_the_summary_is_what_it_was`).
 - ROBOT DATA IS NOT PACKAGE DATA (issue #19, generalised by the
   robot-data-outside-image branch; docs/ROBOT_DATA.md is the contract). One
   image serves any arm, base and site, so the planner config, robot file,
