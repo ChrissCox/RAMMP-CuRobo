@@ -1,0 +1,36 @@
+# Set, move or remove the boxes ONE client owns in the planner's collision
+# world, in one request: the world changes once, between plans, or not at all.
+#
+# A client names itself in `owner` ("fridge"). Its boxes are in the world as
+# "<owner>/<name>", beside the planner's scene (~/set_world, ~/add_obstacles)
+# and the robot's own layers (the chair, the person), and only a request that
+# names their owner changes them: another owner's request, a ~/set_world and a
+# /reset all leave them in. So a client that is done sends `replace` with no
+# boxes; nothing else takes its boxes out but a restart of the planner.
+#
+# Refused whole, and the world before it stays: a frame that is not the
+# planning frame (the planner transforms nothing), a name the owner has no box
+# of on a move or a remove (after a planner restart it has none: send the
+# boxes whole), a name twice, `remove` with `replace`, a non-unit orientation,
+# a dim that is not a number > 0, an owner named "" or "scene" or as a layer
+# is, or more boxes than the planner can hold. Boxes only: send a cylinder's
+# or a sphere's bounding box.
+string owner        # whose boxes: the client's own name
+string frame_id     # the planning frame, arm_mount on RAMMP's robots
+# true: the owner's boxes become exactly `boxes` (none: they are dropped).
+# false: each of `boxes` takes the place of the owner's box of its name (pose
+# and dims), and each name in `remove` is dropped. Neither: nothing changes,
+# and the reply says what the world holds.
+bool replace
+SceneBox[] boxes
+string[] remove     # names of the owner's boxes; only with replace false
+---
+bool success
+string message          # the world it made, by layer and owner, or why it was refused
+# Set on success. `revision` is of this owner's boxes: it counts the requests
+# that changed any owner's boxes since the planner started, so it only grows
+# and no two changes share one. An owner without boxes is at 0. A client that
+# reads back the revision it was last given holds the boxes it last sent.
+uint32 revision
+uint32 world_boxes      # the boxes the world now holds, everyone's ...
+uint32 world_capacity   # ... of the most it can (collision_cache_obb)

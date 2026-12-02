@@ -9,9 +9,11 @@ Actions (node name rammp_curobo):
 Services:
     /rammp_curobo/set_world           rammp_curobo_interfaces/srv/SetWorld
     /rammp_curobo/add_obstacles       rammp_arm_interfaces/srv/AddObstacles
+    /rammp_curobo/update_scene        rammp_curobo_interfaces/srv/UpdateScene
 Subscriptions:
     /reset                            std_msgs/Empty — back to the world
-                                      loaded at boot, layers included
+                                      loaded at boot, layers included; boxes
+                                      a client owns (update_scene) stay
 
 World in, plan out. This node NEVER interacts with the arm: it holds no
 driver, no controller client, no gripper client, and no /joint_states
@@ -54,7 +56,7 @@ from rammp_curobo.contract import check_robot_dir
 from rammp_curobo.urdf_model import write_urdf
 from rammp_arm_interfaces.srv import AddObstacles
 from rammp_curobo_interfaces.action import Blend, PlanToJoints, PlanToPose
-from rammp_curobo_interfaces.srv import SetWorld
+from rammp_curobo_interfaces.srv import SetWorld, UpdateScene
 from rammp_curobo_ros.conversions import (
     obstacles_from_msg,
     trajectory_from_msg,
@@ -361,6 +363,12 @@ class RammpCuroboNode(Node):
             AddObstacles,
             "~/add_obstacles",
             self._add_obstacles_cb,
+            callback_group=self._cb,
+        )
+        self.create_service(
+            UpdateScene,
+            "~/update_scene",
+            self._update_scene_cb,
             callback_group=self._cb,
         )
         # The ROS-wide reset convention: a global topic, not ~/reset.
@@ -671,6 +679,39 @@ class RammpCuroboNode(Node):
                 response.message = self._tag(
                     "added %d boxes (%s)"
                     % (len(request.boxes), self.planner.world_summary())
+                )
+            except Exception as exc:
+                response.success = False
+                response.message = self._tag(str(exc))
+        return response
+
+    def _update_scene_cb(self, request, response):
+        # one owner's boxes, changed between plans: under the plan lock
+        with self._plan_lock:
+            try:
+                if request.frame_id != self.planner.base_frame:
+                    raise ValueError(
+                        "frame_id is %r, expected %r (the planning frame)"
+                        % (request.frame_id, self.planner.base_frame)
+                    )
+                response.revision = self.planner.update_scene(
+                    request.owner,
+                    obstacles_from_msg(request.boxes),
+                    remove=list(request.remove),
+                    replace=request.replace,
+                )
+                response.success = True
+                response.world_boxes = len(self.planner.world_boxes)
+                response.world_capacity = self.planner.collision_cache_obb
+                response.message = self._tag(
+                    "%s at revision %d (%s; %d of %d)"
+                    % (
+                        request.owner,
+                        response.revision,
+                        self.planner.world_summary(),
+                        response.world_boxes,
+                        response.world_capacity,
+                    )
                 )
             except Exception as exc:
                 response.success = False
