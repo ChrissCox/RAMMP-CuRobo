@@ -278,6 +278,248 @@ def test_reset_drops_added_obstacles(cpu_planner, world_sent):
     assert "mug" not in world_sent[-1]
 
 
+# ---- update_scene: boxes a client owns (#53)
+
+
+@pytest.fixture
+def booted(cpu_planner, world_sent):
+    """cpu_planner describing its boot world, as the stubbed _init_curobo
+    would have left it."""
+    _boot(cpu_planner)
+    return cpu_planner
+
+
+def _boot(planner):
+    planner._world_cuboids, planner._world_sources = planner._compose(
+        planner.scene, allow_empty=True
+    )
+
+
+def _owned_keys(planner):
+    return {b["name"] for b in planner.world_boxes if b["layer"] != "scene"}
+
+
+def test_update_scene_replaces_one_owners_boxes_and_nothing_else(booted, world_sent):
+    boot = {b["name"] for b in booted.world_boxes}
+    scene = [o.name for o in booted.scene.obstacles]
+    before = booted.world_summary()
+    boxes = [_box("body"), _box("door", x=0.6)]
+    assert booted.update_scene("fridge", boxes, replace=True) == 1
+    assert world_sent[-1] == boot | {"fridge/body", "fridge/door"}
+    assert [o.name for o in booted.scene.obstacles] == scene  # not the scene's
+    assert (
+        booted.world_summary()
+        == before.replace("%d boxes" % len(boot), "%d boxes" % (len(boot) + 2))
+        + " | owners: fridge 2 (rev 1)"
+    )
+    # replace: what is sent is all the owner keeps
+    assert booted.update_scene("fridge", [_box("handle")], replace=True) == 2
+    assert world_sent[-1] == boot | {"fridge/handle"}
+    assert len(world_sent) == 2  # one world per request
+
+
+def test_update_scene_pads_owned_boxes_and_names_their_owner(booted, world_sent):
+    booted.update_scene("fridge", [_box("body")], replace=True)
+    (body,) = [b for b in booted.world_boxes if b["name"] == "fridge/body"]
+    assert body["layer"] == "fridge"
+    assert body["dims"] == pytest.approx([0.1 + 2 * booted.world_padding] * 3)
+
+
+def test_update_scene_moves_and_removes_named_boxes_in_one_world(booted, world_sent):
+    booted.update_scene(
+        "fridge", [_box("body"), _box("door"), _box("handle")], replace=True
+    )
+    moved = dict(_box("door", x=0.7), rpy_deg=[0, 0, 90], dims=[0.2, 0.1, 0.1])
+    assert booted.update_scene("fridge", [moved], remove=["handle"]) == 2
+    assert len(world_sent) == 2
+    assert _owned_keys(booted) == {"fridge/body", "fridge/door"}
+    world = {b["name"]: b for b in booted.world_boxes}
+    pad = 2 * booted.world_padding
+    assert world["fridge/door"]["pose"][:3] == pytest.approx([0.7, 0, 0.3])
+    assert world["fridge/door"]["pose"][3:] == pytest.approx([0.5**0.5, 0, 0, 0.5**0.5])
+    assert world["fridge/door"]["dims"] == pytest.approx(
+        [0.2 + pad, 0.1 + pad, 0.1 + pad]
+    )
+    assert world["fridge/body"]["pose"][:3] == pytest.approx([0.5, 0, 0.3])  # untouched
+
+
+@pytest.mark.parametrize(
+    "boxes, remove",
+    [([("ghost", 0.6)], []), ([], ["ghost"]), ([("door", 0.6)], ["ghost"])],
+)
+def test_update_scene_refuses_an_unknown_name_whole(booted, world_sent, boxes, remove):
+    booted.update_scene("fridge", [_box("door")], replace=True)
+    before = booted.world_boxes
+    with pytest.raises(ValueError, match="no box named 'ghost'"):
+        booted.update_scene("fridge", [_box(n, x=x) for n, x in boxes], remove)
+    assert len(world_sent) == 1 and booted.world_boxes == before
+    assert booted.update_scene("fridge") == 1  # the revision it was given
+
+
+def test_update_scene_refuses_a_move_for_an_owner_without_boxes(booted, world_sent):
+    # what a client sees after the planner restarted: its boxes are gone, and
+    # a move must not make a world of the door alone
+    with pytest.raises(ValueError, match="'fridge' has no box named 'door'.*replace"):
+        booted.update_scene("fridge", [_box("door")])
+    assert not world_sent and not _owned_keys(booted)
+    assert booted.update_scene("fridge") == 0
+
+
+def test_one_owners_update_never_touches_anothers_boxes(booted, world_sent):
+    assert booted.update_scene("fridge", [_box("door")], replace=True) == 1
+    assert booted.update_scene("oven", [_box("door", x=0.7)], replace=True) == 2
+    assert booted.update_scene("fridge", [_box("body")], replace=True) == 3
+    assert _owned_keys(booted) == {"fridge/body", "oven/door"}
+    with pytest.raises(ValueError, match="'fridge' has no box named 'door'"):
+        booted.update_scene("fridge", remove=["door"])  # the oven's
+    assert booted.update_scene("fridge", replace=True) == 0  # dropped
+    assert _owned_keys(booted) == {"oven/door"}
+    assert booted.update_scene("oven") == 2  # as the oven last sent it
+    assert booted.world_summary().endswith(" | owners: oven 1 (rev 2)")
+    # a revision is never given twice, to an owner that comes back either
+    assert booted.update_scene("fridge", [_box("door")], replace=True) == 5
+
+
+def test_reset_update_world_and_add_obstacles_leave_owned_boxes_in(booted, world_sent):
+    boot = {b["name"] for b in booted.world_boxes}
+    booted.update_scene("fridge", [_box("door")], replace=True)
+    booted.add_obstacles([_box("mug")])
+    assert world_sent[-1] == boot | {"mug", "fridge/door"}
+    booted.reset()
+    assert world_sent[-1] == boot | {"fridge/door"}  # the mug is gone
+    booted.update_world([_box("table")])
+    assert world_sent[-1] == {"obj_table", "fridge/door"}  # the scene replaced
+    assert booted.update_scene("fridge") == 1
+
+
+def test_without_owned_boxes_the_summary_is_what_it_was(booted, world_sent):
+    from rammp_curobo.world import summarize
+
+    sources = {"table": "scene", "person/lap": "person", "floor/floor": "floor"}
+    line = "3 boxes: scene 1 | config layers: person 1 | scene layers: floor 1"
+    assert summarize(sources, ["person"]) == line
+    assert summarize(sources, ["person"], owners={}) == line
+    before = booted.world_summary()
+    booted.update_scene("fridge", [_box("door")], replace=True)
+    booted.update_scene("fridge", replace=True)
+    assert booted.world_summary() == before and "owners" not in before
+
+
+@pytest.mark.parametrize(
+    "kwargs, why",
+    [
+        (dict(boxes=[_box("a"), _box("a", x=0.6)], replace=True), "'a' named more"),
+        (dict(boxes=[_box("door")], remove=["door"]), "'door' named more"),
+        (dict(boxes=[_box("a")], remove=["door"], replace=True), "'remove' goes"),
+        (dict(boxes=[dict(_box("a"), dims=[0, 0.1, 0.1])], replace=True), "dims"),
+        (
+            dict(boxes=[dict(_box("a"), position=[0, float("nan"), 0])], replace=True),
+            "finite",
+        ),
+        (
+            dict(boxes=[_box("b%d" % i) for i in range(61)], replace=True),
+            "collision_cache_obb=60",
+        ),
+    ],
+)
+def test_update_scene_refuses_bad_input_whole(booted, world_sent, kwargs, why):
+    booted.update_scene("fridge", [_box("door")], replace=True)
+    before = booted.world_boxes
+    with pytest.raises(ValueError, match=why):
+        booted.update_scene("fridge", **kwargs)
+    assert len(world_sent) == 1 and booted.world_boxes == before
+    assert booted.update_scene("fridge") == 1
+
+
+@pytest.mark.parametrize("owner", ["", "scene"])
+def test_update_scene_refuses_an_owner_without_a_name_of_its_own(
+    booted, world_sent, owner
+):
+    with pytest.raises(ValueError, match="owner"):
+        booted.update_scene(owner, [_box("door")], replace=True)
+    assert not world_sent
+
+
+def test_update_scene_refuses_a_key_the_scene_already_holds(booted, world_sent):
+    booted.add_obstacles([_box("fridge/door")])
+    with pytest.raises(ValueError, match="two collision boxes are named 'fridge/door'"):
+        booted.update_scene("fridge", [_box("door", x=0.6)], replace=True)
+    assert len(world_sent) == 1
+
+
+def _chair(monkeypatch, urdf_level, layers=True):
+    monkeypatch.setattr(CuRoboPlanner, "_init_curobo", lambda self, warmup: None)
+    cfg, cfg_dir = load_planner_config(str(DATA / "mebot" / "planner.yaml"))
+    cfg["world"] = "example:world_empty.yaml"
+    if not layers:
+        cfg["layers"] = []
+    chair = CuRoboPlanner(cfg, cfg_dir, urdf_path=urdf_level)
+    chair._fixed_spheres = np.empty((0, 4))
+    _boot(chair)
+    return chair, _stub_world(chair, monkeypatch)
+
+
+def test_an_owner_may_not_be_named_as_a_layer_is(monkeypatch, urdf_level):
+    chair, sent = _chair(monkeypatch, urdf_level)
+    with pytest.raises(ValueError, match="'person' is both a layer"):
+        chair.update_scene("person", [_box("lap")], replace=True)
+    assert not sent
+
+
+def test_update_scene_needs_no_scene_boxes_and_keeps_the_config_layers(
+    monkeypatch, urdf_level
+):
+    # the chair after a reset: world_empty.yaml and the config's layers. A
+    # set_world push is refused for a scene without content; an owner's boxes
+    # are content of their own
+    chair, sent = _chair(monkeypatch, urdf_level)
+    layers = {b["name"] for b in chair.world_boxes}
+    assert layers and chair.scene.obstacles == []
+    chair.update_scene("fridge", [_box("door", x=1.5)], replace=True)
+    assert sent[-1] == layers | {"fridge/door"}
+    chair.reset()
+    assert sent[-1] == layers | {"fridge/door"}
+    chair.update_scene("fridge", replace=True)
+    assert sent[-1] == layers
+
+
+def test_owned_boxes_sit_beside_a_scene_file_and_its_own_layers(
+    booted, world_sent, tmp_path
+):
+    # the chair's floor is a layer of the SCENE file, not of the config: an
+    # owner's replace must not drop it, and need not restate it
+    floor = DATA / "mebot" / "layer_mebot_floor.yaml"
+    world = tmp_path / "world.yaml"
+    world.write_text(
+        "base_frame: arm_mount\nlayers: [%s]\nobstacles:\n"
+        "  - {name: table, position: [0.5, 0, 0], dims: [0.1, 0.1, 0.1]}\n" % floor
+    )
+    booted.update_world(str(world))
+    scene = set(world_sent[-1])
+    assert "table" in scene and any(k.startswith("floor/") for k in scene)
+    booted.update_scene("fridge", [_box("door"), _box("body", x=0.7)], replace=True)
+    assert world_sent[-1] == scene | {"fridge/door", "fridge/body"}
+    booted.update_scene("fridge", [_box("door", x=0.6)], remove=["body"])
+    assert world_sent[-1] == scene | {"fridge/door"}
+    assert "scene layers: floor 1 | owners: fridge 1 (rev 2)" in booted.world_summary()
+    booted.update_scene("fridge", replace=True)
+    assert world_sent[-1] == scene
+
+
+def test_dropping_the_last_box_of_an_empty_world_empties_curobo(
+    monkeypatch, urdf_level
+):
+    # cuRobo v0.7.8 keeps the old world on an update with no boxes
+    chair, sent = _chair(monkeypatch, urdf_level, layers=False)
+    cleared = []
+    chair._motion_gen.clear_world_cache = lambda: cleared.append(True)
+    chair.update_scene("fridge", [_box("door")], replace=True)
+    assert sent == [{"fridge/door"}] and not cleared
+    chair.update_scene("fridge", replace=True)
+    assert len(sent) == 1 and cleared == [True]
+    assert chair.world_boxes == []
+
+
 @pytest.fixture
 def blend_planner(cpu_planner, monkeypatch):
     """cpu_planner whose plan_to_joints legs are straight minimum-jerk moves
