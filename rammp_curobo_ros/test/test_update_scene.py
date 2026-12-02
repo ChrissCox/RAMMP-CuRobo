@@ -1,4 +1,4 @@
-"""UpdateScene — one client's own boxes set, moved and removed over ROS.
+"""UpdateScene — shared added boxes set, moved and removed over ROS.
 
 ROS runtime, no GPU: the planner is stubbed as in test_add_obstacles.py, so
 these pin the node's side (frame check, message -> obstacle dicts, the
@@ -33,11 +33,10 @@ class _FakePlanner:
         self.world_boxes = [{}] * 7
 
     def world_summary(self):
-        return "7 boxes: scene 5 | owners: fridge 2 (rev 4)"
+        return "7 boxes: scene 7 | config layers: none | scene layers: none"
 
-    def update_scene(self, owner, boxes, remove, replace):
-        self.calls.append((owner, boxes, remove, replace))
-        return 4
+    def update_scene(self, boxes, remove, replace):
+        self.calls.append((boxes, remove, replace))
 
 
 @pytest.fixture
@@ -63,7 +62,6 @@ def _box(name, xyz=(0.5, 0.0, 0.3), q=(0.0, 0.0, 0.0, 1.0), dims=(0.1, 0.2, 0.3)
 
 
 def _call(node, **request):
-    request.setdefault("owner", "fridge")
     request.setdefault("frame_id", "arm_mount")
     return node._update_scene_cb(UpdateScene.Request(**request), UpdateScene.Response())
 
@@ -83,13 +81,13 @@ def test_a_request_reaches_the_planner_whole_and_the_reply_says_what_it_made(nod
         boxes=[_box("body"), _box("door", q=(0.0, 0.0, s, s))],
     )
     assert resp.success, resp.message
-    assert (resp.revision, resp.world_boxes, resp.world_capacity) == (4, 7, 60)
+    assert (resp.world_boxes, resp.world_capacity) == (7, 60)
     assert resp.message == (
-        "fridge at revision 4 (7 boxes: scene 5 | owners: fridge 2 (rev 4); "
+        "7 boxes: scene 7 | config layers: none | scene layers: none ("
         "7 of 60) (example robot)"
     )
-    ((owner, boxes, remove, replace),) = node.planner.calls
-    assert (owner, remove, replace) == ("fridge", [], True)
+    ((boxes, remove, replace),) = node.planner.calls
+    assert (remove, replace) == ([], True)
     body, door = boxes
     assert body["name"] == "body"
     assert body["position"] == pytest.approx([0.5, 0.0, 0.3])
@@ -100,8 +98,8 @@ def test_a_request_reaches_the_planner_whole_and_the_reply_says_what_it_made(nod
 def test_a_move_and_a_remove_are_one_call_to_the_planner(node):
     resp = _call(node, boxes=[_box("door", xyz=(0.6, 0.1, 0.3))], remove=["handle"])
     assert resp.success, resp.message
-    ((owner, boxes, remove, replace),) = node.planner.calls
-    assert (owner, remove, replace) == ("fridge", ["handle"], False)
+    ((boxes, remove, replace),) = node.planner.calls
+    assert (remove, replace) == (["handle"], False)
     assert boxes[0]["position"] == pytest.approx([0.6, 0.1, 0.3])
 
 
@@ -110,7 +108,7 @@ def test_another_frame_is_refused_before_the_planner(node):
     assert not resp.success
     assert "base_link" in resp.message and "arm_mount" in resp.message
     assert not node.planner.calls
-    assert (resp.revision, resp.world_boxes, resp.world_capacity) == (0, 0, 0)
+    assert (resp.world_boxes, resp.world_capacity) == (0, 0)
 
 
 def test_a_zero_quaternion_is_refused_whole(node):
@@ -122,12 +120,12 @@ def test_a_zero_quaternion_is_refused_whole(node):
 
 
 def test_a_planner_refusal_is_the_reply(node):
-    def refuse(owner, boxes, remove, replace):
-        raise ValueError("owner 'fridge' has no box named 'door'")
+    def refuse(boxes, remove, replace):
+        raise ValueError("not an added box: 'door'")
 
     node.planner.update_scene = refuse
     resp = _call(node, boxes=[_box("door")])
-    assert not resp.success and "no box named 'door'" in resp.message
+    assert not resp.success and "not an added box: 'door'" in resp.message
 
 
 def test_it_waits_for_a_plan_in_flight(node):

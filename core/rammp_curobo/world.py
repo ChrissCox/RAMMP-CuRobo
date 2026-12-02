@@ -79,20 +79,15 @@ def compose_cuboids(
     cache_obb=60,
     *,
     layers=(),
-    owned=None,
     allow_empty=False,
 ):
-    """The collision world of `scene`, the config `layers` and the
-    `owned` boxes, guarded.
+    """The collision world of `scene` and the config `layers`, guarded.
 
     Returns (cuboids, sources). `cuboids` is in world_cuboids' format, in
-    the order scene obstacles, scene props, config layers, scene layers,
-    owned boxes; `sources` maps each key to 'scene', to its layer's name
-    or to its owner, so that a box's layer is never read off its key.
-    Scene boxes keep their v1.0.0 keys, a layer box is '<layer>/<box>' and
-    an owned one '<owner>/<box>'. `owned` maps an owner (a client's name,
-    CuRoboPlanner.update_scene) to its Obstacles; an owner may not be named
-    as a layer of this world is. Every layer box and owned box is padded:
+    the order scene obstacles, scene props, config layers, scene layers;
+    `sources` maps each key to 'scene' or to its layer's name, so that a
+    box's layer is never read off its key. Scene boxes keep their v1.0.0
+    keys, and a layer box is '<layer>/<box>'. Every layer box is padded:
     `no_pad_names` exempts scene obstacles only (the pedestal), as in
     v1.0.0. A file that the config and the scene both list is one layer,
     in the config's place and as the config loaded it. world_cuboids is
@@ -227,16 +222,6 @@ def compose_cuboids(
         for i, o in enumerate(layer.obstacles):
             owner = "layer %r obstacles[%d] in %s" % (layer.name, i, layer.path)
             add("%s/%s" % (layer.name, o.name), layer.name, owner, o, o.dims, pad)
-    for name, boxes in (owned or {}).items():
-        # sources tells a layer from an owner by name alone
-        if any(layer.name == name for layer in chosen):
-            raise ValueError(
-                "%r is both a layer of this world and the owner of boxes sent "
-                "with update_scene; rename one" % name
-            )
-        for i, o in enumerate(boxes):
-            owner = "owner %r boxes[%d]" % (name, i)
-            add("%s/%s" % (name, o.name), name, owner, o, o.dims, pad)
 
     # The scene must bring content of its own, whatever the config adds: a
     # push cut short would otherwise plan as the configured layers alone. A
@@ -381,33 +366,24 @@ def _signed_distances(points, cuboids):
     return outside + np.minimum(q.max(axis=2), 0.0)
 
 
-def summarize(sources, config_layer_names, owners=None):
+def summarize(sources, config_layer_names):
     """Where the boxes of a composed world come from, on one line, e.g.
     "25 boxes: scene 0 | config layers: platform 16, person 8 | scene
     layers: floor 1". `sources` is compose_cuboids' map, and
     `config_layer_names` the layers the planner config lists: one that
-    this world leaves out (ignore=) is still named, with 0. `owners` maps
-    each owner of boxes in it (compose_cuboids' `owned`) to the revision of
-    its boxes: with any, the line ends " | owners: fridge 26 (rev 3)"."""
+    this world leaves out (ignore=) is still named, with 0."""
     counts = Counter(sources.values())
     config = ["%s %d" % (name, counts[name]) for name in config_layer_names]
     scene = [
         "%s %d" % (name, n)
         for name, n in counts.items()
-        if name != "scene"
-        and name not in config_layer_names
-        and name not in (owners or {})
+        if name != "scene" and name not in config_layer_names
     ]
     n = len(sources)
-    line = "%d %s: scene %d | config layers: %s | scene layers: %s" % (
+    return "%d %s: scene %d | config layers: %s | scene layers: %s" % (
         n,
         "box" if n == 1 else "boxes",
         counts["scene"],
         ", ".join(config) or "none",
         ", ".join(scene) or "none",
     )
-    if owners:
-        line += " | owners: " + ", ".join(
-            "%s %d (rev %d)" % (o, counts[o], rev) for o, rev in owners.items()
-        )
-    return line

@@ -107,10 +107,8 @@ collision world's scene. Publishing `std_msgs/Empty` on `/reset` puts it back
 to the world loaded at boot: the start-up scene and its layers, with the config
 layers as always, held in memory since boot (an edit to a file since then does
 not leak in). A reset waits for an in-flight plan. `/reset` is global, so any
-node on the graph that publishes it drops your pushed world too: if you rely on
-`set_world`, push it again after a reset, or send the boxes with
-`update_scene` (below), which a reset leaves in. There is nothing here that can
-move an arm.
+node on the graph that publishes it drops your pushed world and the shared
+pool of added boxes. Restore any geometry your next plan needs after a reset.
 
 ### Obstacles from another container: `/rammp_curobo/add_obstacles`
 
@@ -131,13 +129,10 @@ ros2 service call /rammp_curobo/add_obstacles rammp_arm_interfaces/srv/AddObstac
 
 - **Boxes join the world; nothing is replaced.** The scene, the layers and every
   box added before stay. Calls are anonymous and accumulate.
-- **Nothing removes a single box.** `/reset` returns to the world loaded at
-  boot, dropping every added box, from every caller. A `set_world` push
-  replaces them too, since they joined its scene, and so does a planner
-  restart: they are held in memory only.
-- **A name already in the world is refused**, so re-adding the same objects
-  needs a reset first. Prefix names with your engine (`perception/mug`) to stay
-  clear of other callers'.
+- **Use `update_scene` to move or remove a box.** A successful `set_world`,
+  `/reset`, or a planner restart clears the entire pool.
+- **A name already in the world is refused.** Choose names that distinguish
+  your boxes from other callers' boxes, for example `perception/mug`.
 - **A call is refused whole** (the world before it stays): a wrong frame, a
   repeated name, a non-unit orientation, a dim not > 0, or more boxes than the
   cache's free slots (the reply's summary says how many are in use).
@@ -149,82 +144,40 @@ ros2 service call /rammp_curobo/add_obstacles rammp_arm_interfaces/srv/AddObstac
 
 In Python the same is `planner.add_obstacles([{'name', 'position', 'dims', 'rpy_deg'}])`.
 
-### A scene your node owns: `/rammp_curobo/update_scene`
+### Editing added boxes: `/rammp_curobo/update_scene`
 
-For a node that builds its obstacles at run time and changes them (a fridge
-whose door swings): the boxes go in the request, as with `add_obstacles`, but
-they are **yours**. You name yourself in `owner`, and your boxes are in the
-world as `<owner>/<name>`, beside the planner's scene and the robot's layers.
-The types are this repo's, `rammp_curobo_interfaces/srv/UpdateScene` and
-`rammp_curobo_interfaces/msg/SceneBox` (name, `geometry_msgs/Pose` of the
-centre, full extents in `dims`: the shape of `CollisionBox`). `frame_id` is
-the planning frame, `arm_mount`.
+`rammp_curobo_interfaces/srv/UpdateScene` edits the shared pool of added
+boxes, including boxes sent through `add_obstacles`. With `replace: true`,
+`boxes` becomes the entire pool and `remove` must be empty. With
+`replace: false`, each box in `boxes` updates an existing added box by
+name, and names in `remove` are deleted. Each name can occur once per
+request. Boot and pushed scene boxes, props, and layers stay outside the pool.
 
 ```text
-# the whole scene, in one request: what you send is all you keep
 ros2 service call /rammp_curobo/update_scene rammp_curobo_interfaces/srv/UpdateScene \
-  "{owner: fridge, frame_id: arm_mount, replace: true, boxes: [
-    {name: body, pose: {position: {x: 1.1, y: 0.0, z: 0.3}, orientation: {w: 1.0}},
-     dims: {x: 0.35, y: 0.48, z: 0.84}},
-    {name: door, pose: {position: {x: 0.9, y: 0.0, z: 0.3}, orientation: {w: 1.0}},
-     dims: {x: 0.04, y: 0.48, z: 0.84}},
-    {name: handle, pose: {position: {x: 0.86, y: 0.2, z: 0.4}, orientation: {w: 1.0}},
-     dims: {x: 0.04, y: 0.02, z: 0.2}}]}"
-# the door has swung and the handle is in the gripper: move one, remove one
+  "{frame_id: arm_mount, replace: true, boxes: [
+    {name: door, pose: {position: {x: 0.6, y: 0.2, z: 0.3},
+      orientation: {w: 1.0}}, dims: {x: 0.04, y: 0.5, z: 0.6}}]}"
+
 ros2 service call /rammp_curobo/update_scene rammp_curobo_interfaces/srv/UpdateScene \
-  "{owner: fridge, frame_id: arm_mount, boxes: [
-    {name: door, pose: {position: {x: 0.8, y: 0.2, z: 0.3}, orientation: {z: 0.383, w: 0.924}},
-     dims: {x: 0.04, y: 0.48, z: 0.84}}], remove: [handle]}"
-# done: take your boxes out
-ros2 service call /rammp_curobo/update_scene rammp_curobo_interfaces/srv/UpdateScene \
-  "{owner: fridge, frame_id: arm_mount, replace: true}"
+  "{frame_id: arm_mount, replace: true, boxes: []}"
 ```
 
-- **One request, one world.** The planner applies a request between plans (it
-  waits for a plan in flight, as `set_world` does) and whole: no plan ever
-  sees half of it. With `replace: true` your boxes become exactly `boxes`.
-  With `replace: false` each of `boxes` takes the place of your box of that
-  name (pose, and dims), and each name in `remove` is dropped.
-- **Only a request naming the owner changes its boxes.** Another owner's
-  request, a `set_world` push, `add_obstacles` and `/reset` all leave them in.
-  They are composed into every world, as the config's layers are, and you
-  never restate the floor or the chair. `owner` is a name, not a credential:
-  it keeps nodes from dropping each other's obstacles by accident, nothing
-  more.
-- **So take them out when you are done**: `replace: true` with no boxes.
-  Nothing else does, short of a planner restart (they are held in memory
-  only). A box left behind is in every later plan, in `arm_mount`, wherever
-  the chair has driven since: a refused plan names it (`fridge/door`), and
-  every reply and the planner's log list the owners
-  (`... | owners: fridge 26 (rev 3)`). An orchestrator may clear an owner it
-  has just finished with, by that same request; it needs the owner's name,
-  not its boxes'. There is no clear-all.
-- **A move or a remove of a name you do not hold is refused**, whole. That is
-  how you learn the planner restarted and holds none of your boxes: send them
-  again with `replace: true`.
-- **The reply says what you hold.** `revision` counts the requests that
-  changed any owner's boxes since the planner started: it only grows, no two
-  changes share one, and an owner without boxes is at 0. A request with no
-  boxes, no names and `replace: false` changes nothing and returns it, so a
-  revision equal to the one you were last given means the planner holds the
-  boxes you last sent. `world_boxes` of `world_capacity` is how full the box
-  cache is, everyone's boxes together, and `message` counts them by layer and
-  owner.
-- **Refused whole** (the world before stays, `success: false`, `message` says
-  why): a wrong frame, an unknown name on a move or remove, a name twice in
-  one request, `remove` with `replace`, a non-unit orientation, a dim not > 0,
-  an owner named `""`, `scene` or as a layer is, a `<owner>/<name>` that a
-  scene box is already called, or more boxes than the cache holds.
-- **Sizes, padding and shapes are as for `add_obstacles`**: the object's own
-  size, padded by the planner; boxes only.
-- **It is cheap.** Nothing is read from disk and cuRobo's box cache is
-  rewritten in one write: on an RTX 3090, 0.6 ms for a 26-box replace or a
-  one-box move in a 49-box world, against 9 ms for the same scene as a
-  `set_world` file (not measured on the Orin).
+Send boxes in the planning frame, with unit quaternions and finite, positive
+full extents in meters. The planner applies its usual padding. Invalid boxes,
+name collisions with the scene or layers, unknown names in a move
+or removal, and cache overflow refuse the request before the world changes.
+On success, `world_boxes` and `world_capacity` report the total number of
+installed boxes and the cache limit.
 
-In Python: `planner.update_scene("fridge", boxes, replace=True)`, then
-`planner.update_scene("fridge", [door], remove=["handle"])`; each returns the
-revision.
+A plan reflects the world at the time it was solved. Wait for a successful
+`update_scene` reply before sending a dependent plan goal. The orchestrator
+publishes `/reset` after each capability to restore the boot world and clear
+added boxes. A successful `set_world` or a planner restart also clears them.
+
+In Python, use `planner.update_scene(boxes, replace=True)`, then
+`planner.update_scene([door], remove=["handle"])`.
+
 
 ### Through several goals without stopping: `/rammp_curobo/blend`
 

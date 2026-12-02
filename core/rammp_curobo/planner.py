@@ -31,7 +31,6 @@ Jetson-specific decisions inherited from RAMMP-Kinova's field notes (do not
 import logging
 import math
 import time
-from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -182,13 +181,8 @@ class CuRoboPlanner:
             )
         self._scene = load_scene(world_path, frame=self.base_frame)
         self._boot_scene = self._scene  # what reset() restores
-        # {owner: {name: Obstacle}}: the boxes clients sent with update_scene,
-        # composed into every world until their owner changes them
-        self._owned = {}
-        # {owner: revision of its boxes}: the count of update_scene calls
-        # that changed any owner's boxes, as it stood at this owner's last
-        self._owned_rev = {}
-        self._revision = 0
+        self._added = ()
+        self._world_ignore = ()
         # Pure Python, so a bad layer, an overflow or a duplicate box fails
         # here, before any GPU work.
         self._compose(self._scene, allow_empty=True)
@@ -294,15 +288,10 @@ class CuRoboPlanner:
                 detail,
             )
 
-    def _compose(
-        self, scene, ignore=frozenset(), layers=None, allow_empty=False, owned=None
-    ):
+    def _compose(self, scene, ignore=frozenset(), layers=None, allow_empty=False):
         """compose_cuboids with this planner's padding, exemptions and cache,
-        and its config layers and owned boxes unless `layers` or `owned` say
-        otherwise. `allow_empty` is for a world that needs no content from
-        `scene` (construction on world_empty.yaml, reset, update_scene):
-        never on a push of a scene."""
-        owned = self._owned if owned is None else owned
+        and its config layers unless `layers` says otherwise. `allow_empty`
+        is for construction only (world_empty.yaml): never on a push."""
         return compose_cuboids(
             scene,
             padding=self.world_padding,
@@ -310,7 +299,6 @@ class CuRoboPlanner:
             no_pad_names=self.no_pad_names,
             cache_obb=self.collision_cache_obb,
             layers=self._layers if layers is None else layers,
-            owned={owner: boxes.values() for owner, boxes in owned.items()},
             allow_empty=allow_empty,
         )
 
@@ -329,11 +317,10 @@ class CuRoboPlanner:
     def _check_fixed_spheres(self, cuboids, sources, scene):
         """Refuse a world in which a padded layer box reaches into a sphere
         that no joint moves: every state, the start of every plan, would be
-        in collision. Scene boxes are cuRobo's to judge, as in v1.0.0, and
-        so are owned ones. `scene` is the one `cuboids` were composed from,
-        whose layers say what padding they were generated for."""
-        names = {layer.name for layer in self._layers + list(scene.layers)}
-        layered = {key: box for key, box in cuboids.items() if sources[key] in names}
+        in collision. Scene boxes are cuRobo's to judge, as in v1.0.0.
+        `scene` is the one `cuboids` were composed from, whose layers say
+        what padding they were generated for."""
+        layered = {key: box for key, box in cuboids.items() if sources[key] != "scene"}
         hits = sphere_box_penetration(self._fixed_spheres, layered)
         if hits:
             key = max(hits, key=hits.get)
@@ -891,8 +878,7 @@ class CuRoboPlanner:
 
     def update_world(self, world, ignore=()):
         """Replace the scene of the collision world. The layers the planner
-        config lists stay: they are composed into every world. So do owned
-        boxes (update_scene).
+        config lists stay. A successful push clears all added boxes.
 
         world: a scene YAML path/name, a Scene, or a list of obstacle dicts
         ({'name', 'position', and 'dims' | 'type'+'radius'(+'height')}).
@@ -918,28 +904,27 @@ class CuRoboPlanner:
                 resolve_config(world, relative_to=self._config_dir, search_cwd=False),
                 frame=self.base_frame,
             )
-        cuboids, sources = self._compose(scene, ignore=ignore)
-        self._install(scene, cuboids, sources)
-        names = [ignore] if isinstance(ignore, str) else sorted(ignore)
+        names = (ignore,) if isinstance(ignore, str) else tuple(sorted(ignore))
+        cuboids, sources = self._compose(scene, ignore=names)
+        self._install(scene, cuboids, sources, ignore=names)
         log.info(
             "Collision world: %s%s",
             self.world_summary(),
             " (ignoring: %s)" % ", ".join(names) if names else "",
         )
 
-    def _install(self, scene, cuboids, sources):
+    def _install(self, scene, cuboids, sources, *, added=(), ignore=()):
         self._check_fixed_spheres(cuboids, sources, scene)
         if cuboids:
             self._motion_gen.update_world(to_world_config(cuboids))
         else:
-            # A world without boxes (world_empty.yaml, no config layers, no
-            # owned boxes; only reset and update_scene compose one): cuRobo
-            # would keep the old world on an update, so disable every box in
-            # its cache in place.
+            # An empty update would leave stale boxes enabled in cuRobo.
             self._motion_gen.clear_world_cache()
         # only now that cuRobo holds it: a refused world leaves the planner
         # describing the world cuRobo kept
         self._scene = scene
+        self._added = added
+        self._world_ignore = ignore
         self._world_cuboids, self._world_sources = cuboids, sources
 
     def add_obstacles(self, obstacles):
@@ -956,117 +941,88 @@ class CuRoboPlanner:
         one: padded, it would be a 4 cm box, where a box without a size is
         a caller's bug.
         """
-        added = [Obstacle(dict(o)) for o in obstacles]
-        for o in added:
-            if not all(d > 0 for d in o.dims):
-                raise ValueError(
-                    "box %r: 'dims' must be greater than 0, got %r" % (o.name, o.dims)
-                )
-        s = self._scene
-        self.update_world(
-            Scene(
-                s.base_frame,
-                list(s.obstacles) + added,
-                s.targets,
-                s.objects,
-                s.layers,
-            )
-        )
+        self._install_added(self._added + self._parse_added(obstacles))
 
-    def update_scene(self, owner, boxes=(), remove=(), replace=False):
-        """Change the boxes of one owner, and nobody else's. Returns the
-        revision of the owner's boxes after the call.
+    def update_scene(self, boxes=(), remove=(), replace=False):
+        """Edit the added boxes shared with add_obstacles, by name.
 
-        owner: the caller's own name ('fridge'). Its boxes are in the world
-        as '<owner>/<name>', beside the scene (update_world, add_obstacles)
-        and the layers, and stay through every update_world and reset():
-        only a call that names their owner changes them.
-        boxes: dicts in the scene YAML's obstacle schema ({'name',
-        'position', 'dims', optional 'rpy_deg'}), in the planning frame;
-        padded as every obstacle is.
-        replace=True: the owner's boxes become exactly `boxes`; none drops
-        them. replace=False: each of `boxes` takes the place of the owner's
-        box of its name (pose and dims), and each name in `remove` is
-        dropped.
-
-        The revision counts the calls that changed any owner's boxes since
-        this planner was built, so it only grows, and no two changes share
-        one: a client that reads back the revision it was last given holds
-        the boxes it last sent. An owner without boxes is at 0, and a call
-        that changes nothing (no boxes, no names) only reads it.
-
-        Refused whole, as update_world refuses, so the world installed
-        before stays: a name the owner has no box of on a move or a remove
-        (a restarted planner has none), a name twice, `remove` with
-        replace, a dim that is not above 0, an owner named '' or 'scene' or
-        as a layer of this world, and more boxes than the cache holds.
-        Composed without `ignore`: a layer the last update_world left out
-        is back.
+        With replace=True, boxes are the entire pool and remove must be empty.
+        Otherwise, each name in boxes or remove must already be in the pool.
+        The base scene and its active exclusions stay as installed.
         """
-        owner, remove = str(owner), list(remove)
-        if owner in ("", "scene"):
-            raise ValueError(
-                "owner must be the caller's own name, and not 'scene'; got %r" % owner
-            )
-        new = [Obstacle(dict(b)) for b in boxes]
-        for o in new:
-            if not all(d > 0 for d in o.dims):
-                raise ValueError(
-                    "box %r: 'dims' must be greater than 0, got %r" % (o.name, o.dims)
-                )
-        counts = Counter([o.name for o in new] + remove)
-        twice = sorted(n for n, c in counts.items() if c > 1)
-        if twice:
-            raise ValueError(
-                "owner %r: %s named more than once in one request"
-                % (owner, ", ".join(map(repr, twice)))
-            )
+        boxes = self._parse_added(boxes)
+        remove = tuple(remove)
+        names = [box.name for box in boxes] + list(remove)
+        if len(names) != len(set(names)):
+            raise ValueError("a box name appears more than once in the request")
         if replace:
             if remove:
-                raise ValueError(
-                    "owner %r: 'remove' goes with replace=False; with replace "
-                    "the boxes sent are all the owner keeps" % owner
-                )
-            mine = {o.name: o for o in new}
+                raise ValueError("'remove' requires replace=False")
+            added = boxes
         else:
-            mine = dict(self._owned.get(owner, {}))
-            unknown = sorted(n for n in counts if n not in mine)
+            if not names:
+                return
+            added_by_name = {box.name: box for box in self._added}
+            unknown = sorted(set(names) - added_by_name.keys())
             if unknown:
-                raise ValueError(
-                    "owner %r has no box named %s (it has %d): send its boxes "
-                    "whole, with replace"
-                    % (owner, ", ".join(map(repr, unknown)), len(mine))
-                )
-            for o in new:
-                mine[o.name] = o
+                raise ValueError("not an added box: %s" % ", ".join(map(repr, unknown)))
+            added_by_name.update((box.name, box) for box in boxes)
             for name in remove:
-                del mine[name]
-        if not counts and (not replace or owner not in self._owned):
-            return self._owned_rev.get(owner, 0)  # nothing to change
-        owned = dict(self._owned)
-        owned[owner] = mine
-        if not mine:
-            del owned[owner]
-        # the scene need bring nothing: after a reset to world_empty.yaml it
-        # has no boxes of its own, and the owner's are the world
-        cuboids, sources = self._compose(self._scene, owned=owned, allow_empty=True)
-        self._install(self._scene, cuboids, sources)
-        self._revision += 1
-        self._owned = owned
-        self._owned_rev.pop(owner, None)
-        if mine:
-            self._owned_rev[owner] = self._revision
+                del added_by_name[name]
+            added = tuple(added_by_name.values())
+        self._install_added(added, ignore=self._world_ignore, allow_empty=True)
+
+    @staticmethod
+    def _parse_added(obstacles):
+        boxes = tuple(Obstacle(dict(o)) for o in obstacles)
+        for box in boxes:
+            if not all(d > 0 for d in box.dims):
+                raise ValueError(
+                    "box %r: 'dims' must be greater than 0, got %r" % (box.name, box.dims)
+                )
+        return boxes
+
+    def _scene_with_added(self, added):
+        scene = self._scene
+        if not added:
+            return scene
+        return Scene(
+            scene.base_frame,
+            list(scene.obstacles) + list(added),
+            scene.targets,
+            scene.objects,
+            scene.layers,
+        )
+
+    def _install_added(self, added, *, ignore=(), allow_empty=False):
+        # An excluded prop or layer still belongs to the base scene.
+        if ignore:
+            excluded = {
+                "obj_" + obj.name for obj in self._scene.objects if obj.name in ignore
+            }
+            excluded.update(
+                "%s/%s" % (layer.name, box.name)
+                for layer in self._layers + self._scene.layers
+                if layer.name in ignore
+                for box in layer.obstacles
+            )
+            conflicts = excluded.intersection(box.name for box in added)
+            if conflicts:
+                raise ValueError(
+                    "added boxes collide with excluded names: %s" % sorted(conflicts)
+                )
+        scene = self._scene_with_added(added)
+        cuboids, sources = self._compose(scene, ignore=ignore, allow_empty=allow_empty)
+        self._install(self._scene, cuboids, sources, added=added, ignore=ignore)
         log.info("Collision world: %s", self.world_summary())
-        return self._owned_rev.get(owner, 0)
 
     def reset(self):
         """Back to the world loaded at boot: its scene layers and the
         config's layers as loaded then (no file is re-read, so an edit since
         boot does not leak in, and a layer an `ignore=` push left out is
-        back). Owned boxes (update_scene) stay: a reset is not their
-        owner's. Also drops any pose cost metric a plan left, and reseeds
-        cuRobo's random generators. The world is exact; plans are only
-        repeatable in practice: after a reset one request usually plans the
+        back). Clears all added boxes, drops any pose cost metric a plan left,
+        and reseeds cuRobo's random generators. The world is exact; plans
+        are only repeatable in practice: after a reset a request usually plans the
         same trajectory again, but cuRobo v0.7.8's finetune solvers keep the
         last plan's dt (no public call restores it) and its GPU solve is not
         bit-for-bit repeatable, so plans can differ by ~1e-3 rad. The robot
@@ -1084,7 +1040,7 @@ class CuRoboPlanner:
     # ----------------------------------------------------------------- queries
     @property
     def scene(self):
-        return self._scene
+        return self._scene_with_added(self._added)
 
     @property
     def world_name(self):
@@ -1097,7 +1053,7 @@ class CuRoboPlanner:
         """The installed collision world, box by box: [{'name', 'layer',
         'dims', 'pose'}]. 'name' is the box's key in the world ('table',
         'obj_mug', 'person/lap'), 'layer' is 'scene' or the layer the box
-        comes from or its owner, 'dims' are padded, and 'pose' is [x, y, z, qw, qx, qy,
+        comes from, 'dims' are padded, and 'pose' is [x, y, z, qw, qx, qy,
         qz] in the base frame: the boxes cuRobo was given."""
         return [
             {
@@ -1113,11 +1069,7 @@ class CuRoboPlanner:
         """Where the installed world's boxes come from, on one line, e.g.
         "25 boxes: scene 0 | config layers: platform 16, person 8 | scene
         layers: floor 1"."""
-        return summarize(
-            self._world_sources,
-            [layer.name for layer in self._layers],
-            owners={owner: self._owned_rev[owner] for owner in self._owned},
-        )
+        return summarize(self._world_sources, [layer.name for layer in self._layers])
 
     def fk(self, q, quat_order="xyzw"):
         """Forward kinematics of a controller-order joint vector ->

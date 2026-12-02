@@ -52,9 +52,10 @@ move with a remove. It then checks that the two worlds are one to cuRobo (the
 same boxes, and the same verdict on 4000 random states) and plans the same
 requests in both. A GPU solve is not bit-for-bit repeatable, so the plans are
 compared as a spread: between the two worlds, against one world planned again.
+Use a boot scene with only layers so both paths install the same geometry.
 
 ```bash
 docker run --rm --gpus all -v "$PWD":/work -v <robots>/<robot>:/robot:ro rammp-curobo-bench:x86 \
     python3 bench/scene_bench.py --config /robot/curobo/planner.yaml --urdf <the arm's URDF> \
-    --world <a scene file whose layers are the boot world's> --start <7 joint angles>
+    --world <an obstacle-only scene with the boot world's layers> --start <7 joint angles>
 ```

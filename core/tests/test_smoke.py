@@ -195,34 +195,29 @@ def test_an_added_box_collides_in_curobo_and_reset_removes_it(planner):
     assert planner.check_state_valid(q)[0]
 
 
-def test_an_owned_box_collides_moves_survives_a_reset_and_leaves_with_its_owner(
-    planner,
-):
+def test_an_added_box_collides_moves_and_is_cleared_by_reset(planner):
     q = planner.retract_pose
     assert planner.check_state_valid(q)[0]
     booted = planner.world_boxes
     pos, _ = planner.fk(q)  # around the tool: the arm reaches into it
     probe = {"name": "probe", "position": list(pos), "dims": [0.1, 0.1, 0.1]}
     try:
-        planner.update_scene("test", [probe], replace=True)
+        planner.update_scene([probe], replace=True)
         added = [b for b in planner.world_boxes if b not in booted]
-        assert [(b["name"], b["layer"]) for b in added] == [("test/probe", "test")]
+        assert [(b["name"], b["layer"]) for b in added] == [("probe", "scene")]
         _check_read_back(planner)
         ok, detail = planner.check_state_valid(q)
-        assert not ok and "test/probe" in detail
-        planner.reset()  # not its owner's: the box stays, in cuRobo too
-        _check_read_back(planner)
-        assert not planner.check_state_valid(q)[0]
+        assert not ok and "probe" in detail
         # a move is the same box somewhere else: 1 m up, the arm is clear
         away = dict(probe, position=[pos[0], pos[1], pos[2] + 1.0])
-        planner.update_scene("test", [away])
+        planner.update_scene([away])
         assert len(planner.world_boxes) == len(booted) + 1
         _check_read_back(planner)
         assert planner.check_state_valid(q)[0]
-        planner.update_scene("test", [probe])
+        planner.update_scene([probe])
         assert not planner.check_state_valid(q)[0]
     finally:
-        planner.update_scene("test", replace=True)
+        planner.reset()
     assert planner.world_boxes == booted
     _check_read_back(planner)
     assert planner.check_state_valid(q)[0]
@@ -1466,7 +1461,7 @@ def test_reset_to_an_empty_boot_world_empties_cuRobo(urdf_level, tmp_path):
     assert empty.check_state_valid(empty.retract_pose)[0]
 
 
-def test_dropping_the_only_owned_box_of_an_empty_world_empties_cuRobo(
+def test_dropping_the_only_added_box_of_an_empty_world_empties_cuRobo(
     urdf_level, tmp_path
 ):
     # as the reset above: cuRobo keeps the old world on an update without boxes
@@ -1478,9 +1473,9 @@ def test_dropping_the_only_owned_box_of_an_empty_world_empties_cuRobo(
     empty = CuRoboPlanner.from_config(str(path), urdf_path=urdf_level)
     pos, _ = empty.fk(empty.retract_pose)
     block = {"name": "block", "position": pos, "dims": [0.3, 0.3, 0.3]}
-    empty.update_scene("test", [block], replace=True)
+    empty.update_scene([block], replace=True)
     assert not empty.check_state_valid(empty.retract_pose)[0]
-    empty.update_scene("test", replace=True)
+    empty.update_scene(replace=True)
     assert empty.world_boxes == []
     checker = empty._motion_gen.world_coll_checker
     assert not checker._cube_tensor_list[2][0].any()  # every slot disabled

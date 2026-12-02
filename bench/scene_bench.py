@@ -6,7 +6,7 @@
         --urdf <robot>.urdf --world <scene>.yaml --start 0.47 -2.0 3.12 -2.18 0.06 -1.18 1.28
 
 `--world` is a scene file the planner would be pushed (its obstacles become
-the owner's boxes; its layers must be the boot world's, so that both worlds
+the added boxes; its layers must be the boot world's, so that both worlds
 hold the same boxes). Library calls only: a service call adds its transport
 and the client's own work on top of both. Needs a GPU; not shipped.
 """
@@ -39,10 +39,10 @@ def _ms(fn, sync, reps):
     )
 
 
-def _geometry(planner, owner):
-    """The world's boxes without their names' owner: {name: (dims, pose)}."""
+def _geometry(planner):
+    """World geometry keyed by collision box name."""
     return {
-        b["name"].removeprefix(owner + "/"): (b["dims"], b["pose"])
+        b["name"]: (b["dims"], b["pose"])
         for b in planner.world_boxes
     }
 
@@ -79,7 +79,7 @@ def main():
     print("boot world:   ", p.world_summary())
     p.update_world(args.world)
     print("file world:   ", p.world_summary())
-    by_file = _geometry(p, "bench")
+    by_file = _geometry(p)
     with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
         print(
             "client: write the YAML        ",
@@ -90,23 +90,23 @@ def main():
         _ms(lambda i: p.update_world(args.world), sync, args.reps),
     )
     p.reset()
-    p.update_scene("bench", boxes, replace=True)
-    print("owned world:  ", p.world_summary())
-    same = _geometry(p, "bench") == by_file
-    print("same boxes, dims and poses as the file world:", same)
+    p.update_scene(boxes, replace=True)
+    print("added world:  ", p.world_summary())
+    if _geometry(p) != by_file:
+        ap.error("worlds differ: use a boot scene with only the matching layers")
     print(
         "update_scene replace, %2d boxes" % len(boxes),
-        _ms(lambda i: p.update_scene("bench", boxes, replace=True), sync, args.reps),
+        _ms(lambda i: p.update_scene(boxes, replace=True), sync, args.reps),
     )
     print(
         "update_scene move 1 box       ",
-        _ms(lambda i: p.update_scene("bench", [swung(i)]), sync, args.reps),
+        _ms(lambda i: p.update_scene([swung(i)]), sync, args.reps),
     )
     other = next(b for b in boxes if b["name"] != args.move)
 
     def move_and_remove(i):
-        p.update_scene("bench", [swung(i)], remove=[other["name"]])
-        p.update_scene("bench", boxes, replace=True)
+        p.update_scene([swung(i)], remove=[other["name"]])
+        p.update_scene(boxes, replace=True)
 
     print("  move 1 + remove 1, + replace", _ms(move_and_remove, sync, args.reps))
     print("GPU memory, peak: %d MiB" % (torch.cuda.max_memory_allocated() // 2**20))
@@ -150,28 +150,27 @@ def main():
         ]
 
     def in_file_world():
-        p.update_scene("bench", replace=True)
         p.update_world(args.world)
 
-    def in_owned_world():
+    def in_added_world():
         p.reset()
-        p.update_scene("bench", boxes, replace=True)
+        p.update_scene(boxes, replace=True)
 
     in_file_world()
     assert p.check_state_valid(start)[0], "start is not valid in the file world"
     feasible_file = p._feasible(qs)
     file_plans = [plan_all() for _ in range(args.plan_reps)]
-    in_owned_world()
-    feasible_owned = p._feasible(qs)
-    owned_plans = [plan_all() for _ in range(args.plan_reps)]
+    in_added_world()
+    feasible_added = p._feasible(qs)
+    added_plans = [plan_all() for _ in range(args.plan_reps)]
     print(
         "collision check of %d random states: %d feasible in the file world, "
-        "%d in the owned world, %d states judged differently"
+        "%d in the added world, %d states judged differently"
         % (
             len(qs),
             feasible_file.sum(),
-            feasible_owned.sum(),
-            (feasible_file != feasible_owned).sum(),
+            feasible_added.sum(),
+            (feasible_file != feasible_added).sum(),
         )
     )
     # 2. the same requests planned in both: a GPU solve is not bit-for-bit
@@ -179,24 +178,24 @@ def main():
     # spread of one world planned again
     n = len(goals)
     print(
-        "plans succeeding, of %d goals x %d reps: file world %d, owned world %d"
+        "plans succeeding, of %d goals x %d reps: file world %d, added world %d"
         % (
             n,
             args.plan_reps,
             sum(t is not None for run in file_plans for t in run),
-            sum(t is not None for run in owned_plans for t in run),
+            sum(t is not None for run in added_plans for t in run),
         )
     )
     again = np.array(
         [differ(a, b) for i, a in enumerate(file_plans) for b in file_plans[i + 1 :]]
     )
-    across = np.array([differ(a, b) for a in file_plans for b in owned_plans])
+    across = np.array([differ(a, b) for a in file_plans for b in added_plans])
     print(
         "max |dq| per goal, file world vs itself (rad):  ",
         np.round(again.max(axis=0), 4).tolist(),
     )
     print(
-        "max |dq| per goal, file world vs owned (rad):   ",
+        "max |dq| per goal, file world vs added (rad):   ",
         np.round(across.max(axis=0), 4).tolist(),
     )
     print(
@@ -204,7 +203,7 @@ def main():
         np.round(np.median(again, axis=0), 4).tolist(),
     )
     print(
-        "median |dq| per goal, file vs owned (rad):      ",
+        "median |dq| per goal, file vs added (rad):      ",
         np.round(np.median(across, axis=0), 4).tolist(),
     )
 

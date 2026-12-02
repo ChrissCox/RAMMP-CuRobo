@@ -149,8 +149,9 @@ plan from (`start_joints`, **required** — the planner has no view of any
 arm) and return the trajectory; `/rammp_curobo/blend` joins plans they
 returned into one that doesn't stop between them, each at its own speed.
 The obstacles are a world file (`/rammp_curobo/set_world`), or boxes in a
-request: `/rammp_curobo/add_obstacles`, or `/rammp_curobo/update_scene` for a
-node that owns its boxes and moves or removes them.
+request. `/rammp_curobo/add_obstacles` appends to the shared pool of added
+boxes, and `/rammp_curobo/update_scene` edits or replaces that pool. Both
+`set_world` and `/reset` clear it.
 See **INTEGRATION.md** for client code, and **docker/** to run the same thing as a container. With the arm on the
 MEBot wheelchair, point `config:` at the chair's own files, which ship with
 that robot rather than in this image (see **Obstacle layers** below).
@@ -487,7 +488,6 @@ that cuRobo honours them.
 | both bringups fight / controllers flap                                                           | MuJoCo sim and kortex bringup both claim `/controller_manager` — run exactly one                                                                                                                                                                         |
 | `update_world` seems ignored / obstacles missing                                                 | cuRobo v0.7.8: cylinders/spheres in a WorldConfig are silently dropped (cuboids only), and an empty world silently keeps the previous one — the library guards both, custom worlds go in as boxes                                                        |
 | `INVALID_START` on the chair config                                                              | the start is inside a layer; the error names the boxes and how deep. The bench retract is inside the person layer — plan from the arm's measured state                                                                                                   |
-| a plan fails on a box named `<owner>/<name>` nobody is using                                     | a node sent it with `update_scene` and did not take it out; `/reset` leaves owned boxes in. Clear that owner: `update_scene` with `owner`, `replace: true` and no boxes (or restart the planner)                                                         |
 | set_world refused: "empty apart from the configured layers"                                      | the pushed scene has no obstacles, objects or layers of its own (a world file cut short?); the planner config's layers alone are never taken as a world                                                                                                  |
 | `AttributeError: wp.torch` in mesh collision                                                     | newer warp needs explicit `import warp.torch` — the library does this; if embedding cuRobo yourself, copy that                                                                                                                                           |
 | `ros2 topic echo` prints "A message was lost!!!"                                                 | benign QoS depth artifact of echo on a 500 Hz topic                                                                                                                                                                                                      |
