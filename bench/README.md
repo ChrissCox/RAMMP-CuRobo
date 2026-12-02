@@ -42,3 +42,19 @@ docker run --rm --gpus all -v "$PWD":/work -v <robots>/<robot>:/robot:ro rammp-c
 ```
 
 The report then adds a `live` row: the plans as they were executed.
+
+## Sending a scene: file against request
+
+`scene_bench.py` times one scene through a world file (`update_world`, what
+`/rammp_curobo/set_world` does) and through `update_scene` (what
+`/rammp_curobo/update_scene` does): a whole replace, a one-box move and a
+move with a remove. It then checks that the two worlds are one to cuRobo (the
+same boxes, and the same verdict on 4000 random states) and plans the same
+requests in both. A GPU solve is not bit-for-bit repeatable, so the plans are
+compared as a spread: between the two worlds, against one world planned again.
+
+```bash
+docker run --rm --gpus all -v "$PWD":/work -v <robots>/<robot>:/robot:ro rammp-curobo-bench:x86 \
+    python3 bench/scene_bench.py --config /robot/curobo/planner.yaml --urdf <the arm's URDF> \
+    --world <a scene file whose layers are the boot world's> --start <7 joint angles>
+```
