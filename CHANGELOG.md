@@ -51,6 +51,15 @@ that heading to the new version and bumps the five places the number lives.
   symbol is still missing), and the planner no longer routes linalg to MAGMA,
   which the wheel does not have. On x86, whose wheels do have MAGMA, CUDA
   linalg (only the graph planner's) now uses torch's default backend.
+- **A plan request no longer slows with the goals served before it** (#78).
+  The three action servers kept every finished goal for rclpy's default
+  `result_timeout` of 900 s, and each request cost more the more were kept:
+  about 1 ms per 100 goals on a desktop, and on the Orin a blend check went
+  from 34 ms to 219 ms after 60 fridge opens in 13 minutes. They now keep a
+  finished goal for 10 s. A client that asks for the result when its goal is
+  accepted (rclpy's and rclcpp's clients, `ros2 action send_goal`) sees no
+  difference; one that asks more than 10 s after the plan ended gets no
+  result.
 - **`/reset` works on a profile whose boot world is `world_empty.yaml` with
   config layers.** It restored the boot world through `update_world`, which
   refuses a scene with no boxes of its own, so the reset failed with an ERROR
