@@ -1,7 +1,7 @@
 """The planner never reaches the arm (issue #6), checked by machine.
 
-rammp_curobo_ros depends on rammp_arm_interfaces only to SERVE AddObstacles
-(with CollisionBox). Every arm action and service (ExecuteJointTrajectory,
+The planner uses rammp_arm_interfaces for AddObstacles and the CollisionBox
+shared by both obstacle services. Every arm action and service (ExecuteJointTrajectory,
 GoTo*) is importable from that same dependency, so this pins that the
 package's code names nothing else from it. No ROS needed: it reads source.
 A tripwire for static imports, not a sandbox: importlib or a type looked up

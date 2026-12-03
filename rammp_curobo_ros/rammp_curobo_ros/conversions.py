@@ -85,7 +85,7 @@ def trajectory_from_msg(msg, joint_names, frame_id=""):
 
 
 def obstacles_from_msg(boxes):
-    """CollisionBox[] -> the planner's obstacle dicts (rpy_deg from the
+    """Shared CollisionBox[] -> obstacle dicts for both services (rpy_deg from the
     quaternion, which must be a unit one)."""
     out = []
     for b in boxes:

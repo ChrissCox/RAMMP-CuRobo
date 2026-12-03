@@ -18,6 +18,7 @@ import pytest
 
 from rammp_curobo import CuRoboPlanner
 from rammp_curobo.config import load_planner_config
+from rammp_curobo.scene import Layer, Obstacle, Scene
 
 DATA = Path(__file__).parent / "data"
 
@@ -206,6 +207,7 @@ def _stub_world(planner, monkeypatch):
     planner._motion_gen = types.SimpleNamespace(
         update_world=lambda wc: sent.append(set(wc.cuboid)),
         reset=lambda reset_seed: None,
+        reset_seed=lambda: None,
     )
     planner._reset_pose_cost_metric = lambda: None
     return sent
@@ -276,6 +278,264 @@ def test_reset_drops_added_obstacles(cpu_planner, world_sent):
     cpu_planner.reset()
     assert [o.name for o in cpu_planner.scene.obstacles] == boot
     assert "mug" not in world_sent[-1]
+
+
+@pytest.mark.parametrize("failure", ["pose cost metric", "reseed"])
+def test_reset_commits_boot_world_despite_housekeeping_failure(
+    cpu_planner, world_sent, monkeypatch, caplog, failure
+):
+    boot, _ = cpu_planner._compose(cpu_planner.scene, allow_empty=True)
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.add_obstacles([_box("door")])
+    calls = []
+
+    def housekeeping(step):
+        calls.append(step)
+        if step == failure:
+            raise RuntimeError("injected housekeeping failure")
+
+    monkeypatch.setattr(
+        cpu_planner, "_reset_pose_cost_metric", lambda: housekeeping("pose cost metric")
+    )
+    monkeypatch.setattr(
+        cpu_planner._motion_gen, "reset_seed", lambda: housekeeping("reseed")
+    )
+
+    assert cpu_planner.reset() is None
+    assert world_sent[-1] == set(boot)
+    assert {box["name"] for box in cpu_planner.world_boxes} == set(boot)
+    assert calls == ["pose cost metric", "reseed"]
+    assert any(
+        record.levelname == "ERROR"
+        and "Boot world installed" in record.message
+        and failure in record.message
+        for record in caplog.records
+    )
+    assert cpu_planner.blend_legs([], []).status == "BAD_LEG"
+    with pytest.raises(ValueError, match="not an added box.*door"):
+        cpu_planner.update_scene(remove=["door"])
+
+
+# ---- update_scene: the shared pool of added boxes (#53)
+
+
+def test_update_scene_moves_and_removes_boxes_from_add_obstacles(
+    cpu_planner, world_sent
+):
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.add_obstacles([_box("door"), _box("handle")])
+    moved = dict(_box("door", x=0.7), rpy_deg=[0, 0, 90], dims=[0.1, 0.2, 0.3])
+    cpu_planner.update_scene([moved], remove=["handle"])
+    assert world_sent == [
+        {"obj_table"},
+        {"obj_table", "door", "handle"},
+        {"obj_table", "door"},
+    ]
+    door = next(b for b in cpu_planner.world_boxes if b["name"] == "door")
+    assert door["pose"] == pytest.approx([0.7, 0, 0.3, 0.5**0.5, 0, 0, 0.5**0.5])
+    assert door["dims"] == pytest.approx(
+        np.array([0.1, 0.2, 0.3]) + 2 * cpu_planner.world_padding
+    )
+
+
+def test_replace_sets_and_clears_the_pool(cpu_planner, world_sent):
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.add_obstacles([_box("mug")])
+    cpu_planner.update_scene([_box("door")], replace=True)
+    assert world_sent[-1] == {"obj_table", "door"}
+    cpu_planner.add_obstacles([_box("handle")])
+    assert world_sent[-1] == {"obj_table", "door", "handle"}
+    cpu_planner.update_scene([], replace=True)
+    assert world_sent[-1] == {"obj_table"}
+    assert [o.name for o in cpu_planner.scene.obstacles] == []
+
+
+def test_set_world_clears_both_sources_of_added_boxes(cpu_planner, world_sent):
+    cpu_planner.update_world([_box("table")])
+    capacity = cpu_planner.collision_cache_obb
+    cpu_planner.update_scene(
+        [_box(f"box{i}") for i in range(capacity - 2)], replace=True
+    )
+    cpu_planner.add_obstacles([_box("mug")])
+    assert len(world_sent[-1]) == capacity
+    before = cpu_planner.world_boxes
+    with pytest.raises(ValueError, match="collision_cache_obb"):
+        cpu_planner.update_world([_box(f"prop{i}") for i in range(capacity + 1)])
+    assert cpu_planner.world_boxes == before and len(world_sent) == 3
+    cpu_planner.update_scene([_box("box0", x=0.7), _box("mug", x=0.8)])
+    assert len(world_sent[-1]) == capacity
+    cpu_planner.update_world([_box("box0")])
+    assert world_sent[-1] == {"obj_box0"}
+    for name in ("box0", "mug", "obj_box0"):
+        with pytest.raises(ValueError, match=f"not an added box.*{name}"):
+            cpu_planner.update_scene(remove=[name])
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_backend_write_failure_restores_world_or_blocks_planning(
+    cpu_planner, world_sent, rollback_fails
+):
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.update_scene([_box("door")], replace=True)
+    before = cpu_planner.world_boxes
+    held = world_sent[-1]
+    original_write = cpu_planner._motion_gen.update_world
+
+    def write_then_fail(world):
+        nonlocal held
+        proposed = set(world.cuboid)
+        if "new_door" in proposed:
+            held = proposed
+            raise RuntimeError("injected after writing")
+        if rollback_fails:
+            raise RuntimeError("injected before restoring")
+        held = proposed
+        original_write(world)
+
+    cpu_planner._motion_gen.update_world = write_then_fail
+    with pytest.raises(RuntimeError, match="injected after writing|restore"):
+        cpu_planner.update_scene([_box("new_door")], replace=True)
+    assert cpu_planner.world_boxes == before
+    if rollback_fails:
+        assert held == {"obj_table", "new_door"}
+        with pytest.raises(RuntimeError, match="collision world unavailable"):
+            cpu_planner.update_scene()
+        assert held == {"obj_table", "new_door"}
+        q = cpu_planner.retract_pose
+        for result in (
+            cpu_planner.plan_to_joints(q, q),
+            cpu_planner.plan_to_pose([0, 0, 0], [0, 0, 0, 1], q),
+            cpu_planner.blend_legs([], []),
+        ):
+            assert not result.success and result.status == "WORLD_UNAVAILABLE"
+        assert cpu_planner.check_state_valid(q) == (
+            False,
+            "collision world unavailable after a backend write failure",
+        )
+        cpu_planner._motion_gen.update_world = original_write
+        cpu_planner.reset()
+        assert cpu_planner.update_scene() is None
+        assert cpu_planner.blend_legs([], []).status == "BAD_LEG"
+    else:
+        assert held == {"obj_table", "door"}
+        cpu_planner.update_scene(remove=["door"])
+        assert world_sent[-1] == {"obj_table"}
+
+
+def test_update_scene_preserves_exclusions_and_reserves_prop_names(
+    cpu_planner, world_sent
+):
+    cpu_planner.update_world([_box("table"), _box("mug")], ignore=["mug"])
+    cpu_planner.update_scene([_box("door")], replace=True)
+    assert world_sent[-1] == {"obj_table", "door"}
+    with pytest.raises(ValueError, match="excluded names.*obj_mug"):
+        cpu_planner.update_scene([_box("obj_mug")], replace=True)
+    assert len(world_sent) == 2
+
+
+def test_excluded_layer_reserves_only_the_effective_copy(
+    cpu_planner, world_sent, tmp_path
+):
+    path = tmp_path / "person.yaml"
+    configured_box = Obstacle(_box("original"))
+    cpu_planner._layers = [Layer("person", True, [configured_box], path)]
+    later_copy = Layer("person", True, [Obstacle(_box("new"))], path)
+    base = Scene("arm_mount", [Obstacle(_box("table"))], [], layers=[later_copy])
+
+    cpu_planner.update_world(base, ignore=["person"])
+    cpu_planner.update_scene([_box("person/new")], replace=True)
+    assert world_sent[-1] == {"table", "person/new"}
+    with pytest.raises(ValueError, match="excluded names.*person/original"):
+        cpu_planner.update_scene([_box("person/original")], replace=True)
+    assert len(world_sent) == 2
+
+
+def test_reset_clears_the_pool_at_capacity(cpu_planner, world_sent):
+    boot, _ = cpu_planner._compose(cpu_planner.scene, allow_empty=True)
+    assert len(boot) > 1
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.update_scene(
+        [_box(f"box{i}") for i in range(cpu_planner.collision_cache_obb - 1)],
+        replace=True,
+    )
+    assert len(world_sent[-1]) == cpu_planner.collision_cache_obb
+    cpu_planner.reset()
+    assert world_sent[-1] == set(boot)
+    with pytest.raises(ValueError, match="not an added box"):
+        cpu_planner.update_scene(remove=["box0"])
+
+
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"boxes": [_box("ghost")]}, "not an added box"),
+        ({"remove": ["door", "obj_table"]}, "not an added box.*table"),
+        ({"boxes": [_box("obj_table")]}, "not an added box.*table"),
+        ({"boxes": [_box("obj_table")], "replace": True}, "two collision boxes"),
+        ({"boxes": [_box("door")], "remove": ["door"]}, "more than once"),
+        ({"boxes": [_box("door"), _box("door")], "replace": True}, "more than once"),
+        ({"remove": ["door"], "replace": True}, "requires replace=False"),
+        ({"boxes": [dict(_box("door"), dims=[0, 1, 1])]}, "dims"),
+        (
+            {"boxes": [_box(f"box{i}") for i in range(60)], "replace": True},
+            "collision_cache_obb",
+        ),
+    ],
+)
+def test_invalid_scene_edit_leaves_world_and_pool_intact(
+    cpu_planner, world_sent, kwargs, error
+):
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.update_scene([_box("door")], replace=True)
+    before = cpu_planner.world_boxes
+    with pytest.raises(ValueError, match=error):
+        cpu_planner.update_scene(**kwargs)
+    assert len(world_sent) == 2 and cpu_planner.world_boxes == before
+    cpu_planner.update_scene(remove=["door"])
+    assert world_sent[-1] == {"obj_table"}
+
+
+def _chair(monkeypatch, urdf_level, layers=True):
+    monkeypatch.setattr(CuRoboPlanner, "_init_curobo", lambda self, warmup: None)
+    cfg, cfg_dir = load_planner_config(str(DATA / "mebot" / "planner.yaml"))
+    cfg["world"] = "example:world_empty.yaml"
+    if not layers:
+        cfg["layers"] = []
+    chair = CuRoboPlanner(cfg, cfg_dir, urdf_path=urdf_level)
+    chair._fixed_spheres = np.empty((0, 4))
+    chair._world_cuboids, chair._world_sources = chair._compose(
+        chair.scene, allow_empty=True
+    )
+    return chair, _stub_world(chair, monkeypatch)
+
+
+def test_scene_edit_preserves_layers_and_refuses_their_box_names(
+    monkeypatch, urdf_level
+):
+    chair, sent = _chair(monkeypatch, urdf_level)
+    layers = {b["name"] for b in chair.world_boxes}
+    layer_box = next(iter(layers))
+    with pytest.raises(ValueError, match="two collision boxes"):
+        chair.update_scene([_box(layer_box)], replace=True)
+    with pytest.raises(ValueError, match="not an added box"):
+        chair.update_scene(remove=[layer_box])
+    assert not sent
+    chair.update_scene([_box("door")], replace=True)
+    assert sent[-1] == layers | {"door"}
+    chair.reset()
+    assert sent[-1] == layers
+
+
+def test_dropping_last_box_clears_cache_and_roadmap(monkeypatch, urdf_level):
+    chair, sent = _chair(monkeypatch, urdf_level, layers=False)
+    cleared = []
+    chair._motion_gen.clear_world_cache = lambda: cleared.append("cache")
+    chair._motion_gen.reset = lambda reset_seed: cleared.append(("roadmap", reset_seed))
+    chair.update_scene([_box("door")], replace=True)
+    assert sent == [{"door"}] and not cleared
+    chair.update_scene(replace=True)
+    assert len(sent) == 1 and cleared == ["cache", ("roadmap", False)]
+    assert chair.world_boxes == []
 
 
 @pytest.fixture

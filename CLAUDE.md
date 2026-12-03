@@ -4,7 +4,7 @@ Standalone cuRobo planning for the RAMMP Kinova Gen3 7-DoF (+ Robotiq
 2F-85): a planning SERVICE — start config + end position in, collision-free
 joint trajectory out — plus one plan-only showcase (`tour_demo`). Parts:
 `core/` (pip `rammp-curobo`, pure Python, NO ROS imports — keep it that
-way), `rammp_curobo_interfaces/` (rosidl, dependency-free by policy),
+way), `rammp_curobo_interfaces/` (rosidl, with shared arm collision boxes),
 `rammp_curobo_ros/` (ament_python node), `docker/` (the service
 containerized for other RAMMP codebases), `docs/ROBOT_DATA.md` (the
 robot-data contract), `sim/mebot_sim/` (the MEBot
@@ -85,6 +85,13 @@ plus the gripper services (2026-08-24, issue #6).
   last only until the next push. Safety geometry (the chair, the person)
   belongs in the planner config. Only an `excludable: true` layer may be
   dropped, by `ignore=`, from Python only (no IDL change).
+- Added boxes (#53, `~/update_scene`, `CuRoboPlanner.update_scene`): a
+  shared pool with `add_obstacles`, keyed by box name. `update_scene` moves
+  and removes existing added boxes or replaces the entire pool. A successful
+  `update_world` or `/reset` clears it, with reset restoring the boot scene.
+  Compose and validate the candidate world before updating cuRobo's cache.
+  Clients wait for the update reply before submitting a plan. A plan reflects
+  the collision world used during its solve.
 - ROBOT DATA IS NOT PACKAGE DATA (issue #19, generalised by the
   robot-data-outside-image branch; docs/ROBOT_DATA.md is the contract). One
   image serves any arm, base and site, so the planner config, robot file,

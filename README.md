@@ -21,7 +21,7 @@ core/                     Layer 1 — pip package `rammp-curobo`: pure-Python
                           cuRobo wrapper, NO ROS imports (the shipped
                           examples only; the robot model is a URDF path
                           you pass)
-rammp_curobo_interfaces/  ROS 2 action/srv definitions (dependency-free)
+rammp_curobo_interfaces/  ROS 2 action/srv definitions (with shared arm collision boxes)
 rammp_curobo_ros/         Layer 2 — plan-only planner node + tour_demo
                           (the showcase: 4 random points chain-planned
                           into one merged trajectory; nothing moves)
@@ -148,6 +148,10 @@ That's the whole service: `/rammp_curobo/plan_to_pose` and
 plan from (`start_joints`, **required** — the planner has no view of any
 arm) and return the trajectory; `/rammp_curobo/blend` joins plans they
 returned into one that doesn't stop between them, each at its own speed.
+The obstacles are a world file (`/rammp_curobo/set_world`), or boxes in a
+request. `/rammp_curobo/add_obstacles` appends to the shared pool of added
+boxes, and `/rammp_curobo/update_scene` edits or replaces that pool. Both
+`set_world` and `/reset` clear it.
 See **INTEGRATION.md** for client code, and **docker/** to run the same thing as a container. With the arm on the
 MEBot wheelchair, point `config:` at the chair's own files, which ship with
 that robot rather than in this image (see **Obstacle layers** below).

@@ -9,14 +9,16 @@ find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(trajectory_msgs REQUIRED)
+find_package(rammp_arm_interfaces REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "action/PlanToPose.action"
   "action/PlanToJoints.action"
   "action/Blend.action"
   "srv/SetWorld.srv"
+  "srv/UpdateScene.srv"
   "msg/ApproachVia.msg"
-  DEPENDENCIES geometry_msgs trajectory_msgs
+  DEPENDENCIES geometry_msgs trajectory_msgs rammp_arm_interfaces
 )
 
 if(BUILD_TESTING)

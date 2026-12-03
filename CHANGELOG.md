@@ -17,11 +17,19 @@ that heading to the new version and bumps the five places the number lives.
 - **`/rammp_curobo/add_obstacles`: boxes into the collision world over ROS, no
   file** (#53). `rammp_arm_interfaces/srv/AddObstacles` carries
   `CollisionBox[]` (name, pose, dims) in `frame_id` `arm_mount`; the boxes join
-  the current world, nothing is replaced, and `/reset` (or a `set_world` push)
-  is how they leave. A repeated name, another frame, a non-unit orientation or
+  the current world. `update_scene` can remove them, and `/reset` and
+  `set_world` clear them. A repeated name, another frame, a non-unit orientation or
   a dim of 0 refuses the call whole. In the library,
   `CuRoboPlanner.add_obstacles(obstacles)`, and
   `geometry.quat_xyzw_to_euler_deg`. New service: MINOR.
+- **`/rammp_curobo/update_scene` edits the shared pool of added boxes** (#53).
+  Moves and removals target existing added boxes by name, including boxes
+  supplied by `add_obstacles`. A replacement sets the entire pool, and an
+  empty replacement clears it. `set_world` and `/reset` also clear it.
+  Wait for a successful reply before sending a plan goal. The reply includes
+  `world_boxes` and `world_capacity`. The Python API is
+  `CuRoboPlanner.update_scene(boxes, remove, replace)`. The new service uses
+  the shared `rammp_arm_interfaces/msg/CollisionBox` type. New service: MINOR.
 - **`rammp_curobo_ros` depends on `rammp_arm_interfaces`**, the shared contract
   in rammp-interfaces-ros2, for `AddObstacles`; it serves that service and
   calls nothing of the arm's. `rammp.repos` pins it at v2.2.0 (import into `deps/` with

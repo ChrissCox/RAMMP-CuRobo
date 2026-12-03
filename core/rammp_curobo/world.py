@@ -71,6 +71,25 @@ def world_cuboids(scene, padding=0.02, ignore=frozenset(), no_pad_names=frozense
     return cuboids
 
 
+def select_layers(layers):
+    """Select the first copy of each file and reject reused layer names."""
+    chosen = []
+    for layer in layers:
+        # one file is one layer, where it is first listed: a file the config
+        # lists composes as the copy loaded with the config, whatever the
+        # file says now. A Layer built in code may have no path: no file
+        if layer.path is not None and any(layer.path == other.path for other in chosen):
+            continue
+        for other in chosen:
+            if other.name == layer.name:
+                raise ValueError(
+                    "layer %r is defined by two files: %s and %s"
+                    % (layer.name, other.path, layer.path)
+                )
+        chosen.append(layer)
+    return chosen
+
+
 def compose_cuboids(
     scene,
     padding=0.02,
@@ -105,9 +124,9 @@ def compose_cuboids(
     two boxes of one key; a scene with no content of its own; more boxes
     than `cache_obb`.
 
-    `allow_empty` is for building a planner only, where there is no old
-    world for cuRobo to keep: the scene then need not bring content of its
-    own, and may compose to no boxes at all. Never pass it on update.
+    With `allow_empty`, the scene need not contribute content and the
+    result may contain no boxes. Use it for construction or when the
+    installer explicitly clears the collision cache on an empty result.
     """
     padding = float(padding)
     # each box is checked before it is padded, so the padding is checked
@@ -119,20 +138,7 @@ def compose_cuboids(
         ignore = [ignore]  # one name, not the set of its letters
     ignore = frozenset(ignore)
     layers = list(layers)
-    chosen = []
-    for layer in layers + list(scene.layers):
-        # one file is one layer, where it is first listed: a file the config
-        # lists composes as the copy loaded with the config, whatever the
-        # file says now. A Layer built in code may have no path: no file
-        if layer.path is not None and any(layer.path == other.path for other in chosen):
-            continue
-        for other in chosen:
-            if other.name == layer.name:
-                raise ValueError(
-                    "layer %r is defined by two files: %s and %s"
-                    % (layer.name, other.path, layer.path)
-                )
-        chosen.append(layer)
+    chosen = select_layers([*layers, *scene.layers])
     for layer in chosen:
         # A generated layer set is certified only for the padding it was
         # generated for, and states it. The boxes themselves circumscribe the
@@ -263,8 +269,8 @@ def to_world_config(cuboids, allow_empty=False):
     boxes and nothing else (see the module docstring). The only function
     in this module that imports cuRobo, and it refuses an empty world
     before it does: one built anywhere but compose_cuboids would otherwise
-    reach update_world, which keeps the world loaded before. `allow_empty`
-    is compose_cuboids', for building a planner only."""
+    reach update_world, which keeps the world loaded before. Use
+    `allow_empty` here only when constructing a collision checker."""
     if not cuboids and not allow_empty:
         raise ValueError(_EMPTY)
     from curobo.geom.types import WorldConfig

@@ -59,7 +59,8 @@ and `pip install --user --no-build-isolation -e <repo>/core`.
 
 ## Over ROS 2 (planning)
 
-Depend on `rammp_curobo_interfaces` (dependency-free rosidl package). With
+Depend on `rammp_curobo_interfaces`. Its shared arm interface dependency
+comes from the version pinned in `rammp.repos`. With
 the planner node running (`ros2 launch rammp_curobo_ros planner.launch.py`;
 it needs `arm_state_publisher` latching `/arm/robot_description` in the same
 domain, and exits 1 without it — see the README):
@@ -107,9 +108,8 @@ collision world's scene. Publishing `std_msgs/Empty` on `/reset` puts it back
 to the world loaded at boot: the start-up scene and its layers, with the config
 layers as always, held in memory since boot (an edit to a file since then does
 not leak in). A reset waits for an in-flight plan. `/reset` is global, so any
-node on the graph that publishes it drops your pushed world too: if you rely on
-`set_world`, push it again after a reset. There is nothing here that can move an
-arm.
+node on the graph that publishes it drops your pushed world and the shared
+pool of added boxes. Restore any geometry your next plan needs after a reset.
 
 ### Obstacles from another container: `/rammp_curobo/add_obstacles`
 
@@ -130,16 +130,13 @@ ros2 service call /rammp_curobo/add_obstacles rammp_arm_interfaces/srv/AddObstac
 
 - **Boxes join the world; nothing is replaced.** The scene, the layers and every
   box added before stay. Calls are anonymous and accumulate.
-- **Nothing removes a single box.** `/reset` returns to the world loaded at
-  boot, dropping every added box, from every caller. A `set_world` push
-  replaces them too, since they joined its scene, and so does a planner
-  restart: they are held in memory only.
-- **A name already in the world is refused**, so re-adding the same objects
-  needs a reset first. Prefix names with your engine (`perception/mug`) to stay
-  clear of other callers'.
-- **A call is refused whole** (the world before it stays): a wrong frame, a
+- **Use `update_scene` to move or remove a box.** A successful `set_world`,
+  `/reset`, or a planner restart clears the entire pool.
+- **A name already in the world is refused.** Choose names that distinguish
+  your boxes from other callers' boxes, for example `perception/mug`.
+- **Validation refuses the call before a cache write.** A wrong frame, a
   repeated name, a non-unit orientation, a dim not > 0, or more boxes than the
-  cache's free slots (the reply's summary says how many are in use).
+  cache's free slots cause a refusal.
 - **Send the object's own size.** Each side is padded by the planner's
   `world_padding` (2 cm by default), as every scene box is; a margin of your
   own doubles it.
@@ -147,6 +144,49 @@ ros2 service call /rammp_curobo/add_obstacles rammp_arm_interfaces/srv/AddObstac
   collides with nothing else. To reach for an object, don't add it.
 
 In Python the same is `planner.add_obstacles([{'name', 'position', 'dims', 'rpy_deg'}])`.
+
+### Editing added boxes: `/rammp_curobo/update_scene`
+
+`rammp_curobo_interfaces/srv/UpdateScene` edits the shared pool of added
+boxes, using the same `rammp_arm_interfaces/msg/CollisionBox` type as
+`add_obstacles`. With `replace: true`,
+`boxes` becomes the entire pool and `remove` must be empty. With
+`replace: false`, each box in `boxes` updates an existing added box by
+name, and names in `remove` are deleted. Each name can occur once per
+request. Boot and pushed scene boxes, props, and layers stay outside the pool.
+
+```text
+ros2 service call /rammp_curobo/update_scene rammp_curobo_interfaces/srv/UpdateScene \
+  "{frame_id: arm_mount, replace: true, boxes: [
+    {name: door, pose: {position: {x: 0.6, y: 0.2, z: 0.3},
+      orientation: {w: 1.0}}, dims: {x: 0.04, y: 0.5, z: 0.6}}]}"
+
+ros2 service call /rammp_curobo/update_scene rammp_curobo_interfaces/srv/UpdateScene \
+  "{frame_id: arm_mount, replace: true, boxes: []}"
+```
+
+Send boxes in the planning frame, with unit quaternions and finite, positive
+full extents in meters. The planner applies its usual padding. Invalid boxes,
+name collisions with the scene or layers, unknown names in a move
+or removal, and cache overflow refuse the request before the world changes.
+On success, `world_boxes` and `world_capacity` report the total number of
+installed boxes and the cache limit.
+
+If a backend write raises, the planner tries to restore the last committed
+world. If restoration also fails, planning is unavailable and an empty
+`update_scene` edit is refused. Python's `scene`, `world_boxes`, and
+`world_summary()` still describe the last committed snapshot. A successful
+world install or rollback restores planning. After `/reset` installs the
+boot world and clears the pool, any pose cost cleanup or reseed error is
+logged separately.
+
+A plan reflects the world at the time it was solved. Wait for a successful
+`update_scene` reply before sending a dependent plan goal. The orchestrator
+publishes `/reset` after each capability to restore the boot world and clear
+added boxes. A successful `set_world` or a planner restart also clears them.
+
+In Python, use `planner.update_scene(boxes, replace=True)`, then
+`planner.update_scene([door], remove=["handle"])`.
 
 ### Through several goals without stopping: `/rammp_curobo/blend`
 
@@ -284,10 +324,10 @@ they cost. For a caller:
   installs once per machine (add to setup.sh alongside the other pip deps,
   rosdep-stub pattern like `python3-kortex-api`).
 - **The dependency arrow points one way.** Your package depends on
-  `rammp_curobo_interfaces` (and `rammp_arm_interfaces` for `add_obstacles`);
-  this repo depends on nothing of yours. It uses the shared
-  `rammp_arm_interfaces` only to serve `AddObstacles`, and calls nothing of
-  the arm's. If you find yourself adding your driver's package or IDL to
+  `rammp_curobo_interfaces` (`update_scene` included; and
+  `rammp_arm_interfaces` for `add_obstacles`);
+  this repo uses the shared `rammp_arm_interfaces` for obstacle messages
+  and calls no arm APIs. If you find yourself adding your driver's package or IDL to
   `rammp_curobo_ros/package.xml`, the design has gone wrong — see issue #6.
 - **No mutual-exclusion problem to solve.** This planner never claims the
   arm, a `/controller_manager`, or a gripper, so it can run alongside any

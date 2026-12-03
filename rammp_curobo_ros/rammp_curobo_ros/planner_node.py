@@ -9,6 +9,7 @@ Actions (node name rammp_curobo):
 Services:
     /rammp_curobo/set_world           rammp_curobo_interfaces/srv/SetWorld
     /rammp_curobo/add_obstacles       rammp_arm_interfaces/srv/AddObstacles
+    /rammp_curobo/update_scene        rammp_curobo_interfaces/srv/UpdateScene
 Subscriptions:
     /reset                            std_msgs/Empty — back to the world
                                       loaded at boot, layers included
@@ -54,7 +55,7 @@ from rammp_curobo.contract import check_robot_dir
 from rammp_curobo.urdf_model import write_urdf
 from rammp_arm_interfaces.srv import AddObstacles
 from rammp_curobo_interfaces.action import Blend, PlanToJoints, PlanToPose
-from rammp_curobo_interfaces.srv import SetWorld
+from rammp_curobo_interfaces.srv import SetWorld, UpdateScene
 from rammp_curobo_ros.conversions import (
     obstacles_from_msg,
     trajectory_from_msg,
@@ -376,6 +377,12 @@ class RammpCuroboNode(Node):
             self._add_obstacles_cb,
             callback_group=self._cb,
         )
+        self.create_service(
+            UpdateScene,
+            "~/update_scene",
+            self._update_scene_cb,
+            callback_group=self._cb,
+        )
         # The ROS-wide reset convention: a global topic, not ~/reset.
         self.create_subscription(
             Empty, "/reset", self._reset_cb, 10, callback_group=self._cb
@@ -690,17 +697,50 @@ class RammpCuroboNode(Node):
                 response.message = self._tag(str(exc))
         return response
 
+    def _update_scene_cb(self, request, response):
+        # Edit the added boxes under the same lock as planning.
+        with self._plan_lock:
+            try:
+                if request.frame_id != self.planner.base_frame:
+                    raise ValueError(
+                        "frame_id is %r, expected %r (the planning frame)"
+                        % (request.frame_id, self.planner.base_frame)
+                    )
+                self.planner.update_scene(
+                    obstacles_from_msg(request.boxes),
+                    remove=list(request.remove),
+                    replace=request.replace,
+                )
+            except Exception as exc:
+                response.success = False
+                response.message = self._tag(str(exc))
+                return response
+            response.success = True
+            response.world_boxes = len(self.planner.world_boxes)
+            response.world_capacity = self.planner.collision_cache_obb
+            response.message = self._tag(
+                "%s (%d of %d)"
+                % (
+                    self.planner.world_summary(),
+                    response.world_boxes,
+                    response.world_capacity,
+                )
+            )
+        return response
+
     def _reset_cb(self, _msg):
         # Waits out an in-flight plan rather than resetting under it.
         with self._plan_lock:
             try:
                 self.planner.reset()
             except Exception as exc:
-                self.get_logger().error("Reset failed — %s" % exc)
+                self.get_logger().error(
+                    "Boot collision world install failed — %s" % exc
+                )
                 return
-        self.get_logger().info(
-            "Planner reset — collision world: %s" % self.planner.world_summary()
-        )
+            self.get_logger().info(
+                "Boot collision world installed — %s" % self.planner.world_summary()
+            )
 
 
 def main(args=None):

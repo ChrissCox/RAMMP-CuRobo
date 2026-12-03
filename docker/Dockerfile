@@ -121,7 +121,7 @@ COPY core/pyproject.toml core/setup.py core/COLCON_IGNORE /opt/rammp_curobo_src/
 COPY core/rammp_curobo/ /opt/rammp_curobo_src/core/rammp_curobo/
 COPY rammp_curobo_interfaces/ /opt/rammp_curobo_src/rammp_curobo_interfaces/
 COPY rammp_curobo_ros/ /opt/rammp_curobo_src/rammp_curobo_ros/
-# rammp_arm_interfaces (AddObstacles) at rammp.repos's pin, built alongside.
+# Import the pinned arm interfaces for AddObstacles and UpdateScene.
 COPY rammp.repos /opt/rammp_curobo_src/
 RUN apt-get update && apt-get install -y --no-install-recommends python3-vcstool \
     && rm -rf /var/lib/apt/lists/* \

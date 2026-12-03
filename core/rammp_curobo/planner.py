@@ -54,12 +54,14 @@ from rammp_curobo.validate import validate_trajectory
 from rammp_curobo.world import (
     compose_cuboids,
     point_box_distance,
+    select_layers,
     sphere_box_penetration,
     summarize,
     to_world_config,
 )
 
 log = logging.getLogger("rammp_curobo")
+_WORLD_UNAVAILABLE = "collision world unavailable after a backend write failure"
 
 # blend_legs: a leg must start and end slower than this (cuRobo's plans end
 # within about 0.02 rad/s of rest), and start within this of where the one
@@ -181,6 +183,9 @@ class CuRoboPlanner:
             )
         self._scene = load_scene(world_path, frame=self.base_frame)
         self._boot_scene = self._scene  # what reset() restores
+        self._added = ()
+        self._world_ignore = ()
+        self._world_ready = True
         # Pure Python, so a bad layer, an overflow or a duplicate box fails
         # here, before any GPU work.
         self._compose(self._scene, allow_empty=True)
@@ -288,8 +293,8 @@ class CuRoboPlanner:
 
     def _compose(self, scene, ignore=frozenset(), layers=None, allow_empty=False):
         """compose_cuboids with this planner's padding, exemptions and cache,
-        and its config layers unless `layers` says otherwise. `allow_empty`
-        is for construction only (world_empty.yaml): never on a push."""
+        and its config layers unless `layers` says otherwise. Pass
+        `allow_empty` for construction or an install that can clear the cache."""
         return compose_cuboids(
             scene,
             padding=self.world_padding,
@@ -390,6 +395,8 @@ class CuRoboPlanner:
             pose cost before tstep_fraction, so the hold would not be
             applied for most of the path.
         """
+        if not self._world_ready:
+            return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
         t0 = time.monotonic()
         try:
             self._pose_cost_kwargs(constraint, via)
@@ -599,6 +606,8 @@ class CuRoboPlanner:
         'js': force native plan_single_js with no fallback (what 'auto'
         tries first).
         """
+        if not self._world_ready:
+            return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
         t0 = time.monotonic()
         q_goal = [float(v) for v in q_goal]
         if len(q_goal) != len(self.joint_names):
@@ -690,6 +699,8 @@ class CuRoboPlanner:
         corners_m on the result: per junction, how close the tool comes to
         the waypoint (0 where it stops).
         """
+        if not self._world_ready:
+            return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
         t0 = time.monotonic()
         n = len(legs)
         if not legs:
@@ -876,7 +887,7 @@ class CuRoboPlanner:
 
     def update_world(self, world, ignore=()):
         """Replace the scene of the collision world. The layers the planner
-        config lists stay: they are composed into every world.
+        config lists stay. A successful push clears all added boxes.
 
         world: a scene YAML path/name, a Scene, or a list of obstacle dicts
         ({'name', 'position', and 'dims' | 'type'+'radius'(+'height')}).
@@ -902,22 +913,47 @@ class CuRoboPlanner:
                 resolve_config(world, relative_to=self._config_dir, search_cwd=False),
                 frame=self.base_frame,
             )
-        cuboids, sources = self._compose(scene, ignore=ignore)
-        self._install(scene, cuboids, sources)
-        names = [ignore] if isinstance(ignore, str) else sorted(ignore)
+        names = (ignore,) if isinstance(ignore, str) else tuple(sorted(ignore))
+        cuboids, sources = self._compose(scene, ignore=names)
+        self._install(scene, cuboids, sources, ignore=names)
         log.info(
             "Collision world: %s%s",
             self.world_summary(),
             " (ignoring: %s)" % ", ".join(names) if names else "",
         )
 
-    def _install(self, scene, cuboids, sources):
+    def _install(self, scene, cuboids, sources, *, added=(), ignore=()):
         self._check_fixed_spheres(cuboids, sources, scene)
-        self._motion_gen.update_world(to_world_config(cuboids))
-        # only now that cuRobo holds it: a refused world leaves the planner
-        # describing the world cuRobo kept
+        world = to_world_config(cuboids) if cuboids else None
+        try:
+            self._write_world(world)
+        except Exception:
+            # cuRobo can raise after changing part or all of the cache.
+            self._world_ready = False
+            try:
+                previous = self._world_cuboids
+                self._write_world(to_world_config(previous) if previous else None)
+            except Exception as recovery:
+                raise RuntimeError(
+                    "%s: could not restore the previous world: %s"
+                    % (_WORLD_UNAVAILABLE, recovery)
+                ) from recovery
+            self._world_ready = True
+            raise
         self._scene = scene
+        self._added = added
+        self._world_ignore = ignore
         self._world_cuboids, self._world_sources = cuboids, sources
+        self._world_ready = True
+
+    def _write_world(self, world):
+        if world is None:
+            # An empty load would leave stale boxes enabled. Clearing the
+            # cache alone would leave the roadmap from the old world.
+            self._motion_gen.clear_world_cache()
+            self._motion_gen.reset(reset_seed=False)
+        else:
+            self._motion_gen.update_world(world)
 
     def add_obstacles(self, obstacles):
         """Add boxes to the current scene: the world keeps everything it
@@ -926,65 +962,123 @@ class CuRoboPlanner:
 
         obstacles: dicts in the scene YAML's obstacle schema ({'name',
         'position', 'dims', optional 'rpy_deg'}), in the planning frame.
-        Refused whole, as update_world refuses, so the world installed
-        before stays: a name already in the world among the reasons.
+        Validation failures, including a name already in the world,
+        leave the collision cache untouched.
         Composed without `ignore`: a layer the last update_world left out
         is back. A dim of 0 is refused here, though a scene file may hold
         one: padded, it would be a 4 cm box, where a box without a size is
         a caller's bug.
         """
-        added = [Obstacle(dict(o)) for o in obstacles]
-        for o in added:
-            if not all(d > 0 for d in o.dims):
+        self._install_added(self._added + self._parse_added(obstacles))
+
+    def update_scene(self, boxes=(), remove=(), replace=False):
+        """Edit the added boxes shared with add_obstacles, by name.
+
+        With replace=True, boxes are the entire pool and remove must be empty.
+        Otherwise, each name in boxes or remove must already be in the pool.
+        The base scene and its active exclusions stay as installed.
+        """
+        boxes = self._parse_added(boxes)
+        remove = tuple(remove)
+        names = [box.name for box in boxes] + list(remove)
+        if len(names) != len(set(names)):
+            raise ValueError("a box name appears more than once in the request")
+        if replace:
+            if remove:
+                raise ValueError("'remove' requires replace=False")
+            added = boxes
+        else:
+            if not names:
+                if not self._world_ready:
+                    raise RuntimeError(_WORLD_UNAVAILABLE)
+                return
+            added_by_name = {box.name: box for box in self._added}
+            unknown = sorted(set(names) - added_by_name.keys())
+            if unknown:
+                raise ValueError("not an added box: %s" % ", ".join(map(repr, unknown)))
+            added_by_name.update((box.name, box) for box in boxes)
+            for name in remove:
+                del added_by_name[name]
+            added = tuple(added_by_name.values())
+        self._install_added(added, ignore=self._world_ignore, allow_empty=True)
+
+    @staticmethod
+    def _parse_added(obstacles):
+        boxes = tuple(Obstacle(dict(o)) for o in obstacles)
+        for box in boxes:
+            if not all(d > 0 for d in box.dims):
                 raise ValueError(
-                    "box %r: 'dims' must be greater than 0, got %r" % (o.name, o.dims)
+                    "box %r: 'dims' must be greater than 0, got %r"
+                    % (box.name, box.dims)
                 )
-        s = self._scene
-        self.update_world(
-            Scene(
-                s.base_frame,
-                list(s.obstacles) + added,
-                s.targets,
-                s.objects,
-                s.layers,
-            )
+        return boxes
+
+    def _scene_with_added(self, added):
+        scene = self._scene
+        if not added:
+            return scene
+        return Scene(
+            scene.base_frame,
+            list(scene.obstacles) + list(added),
+            scene.targets,
+            scene.objects,
+            scene.layers,
         )
+
+    def _install_added(self, added, *, ignore=(), allow_empty=False):
+        # An excluded prop or layer still belongs to the base scene.
+        if ignore:
+            excluded = {
+                "obj_" + obj.name for obj in self._scene.objects if obj.name in ignore
+            }
+            excluded.update(
+                "%s/%s" % (layer.name, box.name)
+                for layer in select_layers([*self._layers, *self._scene.layers])
+                if layer.name in ignore
+                for box in layer.obstacles
+            )
+            conflicts = excluded.intersection(box.name for box in added)
+            if conflicts:
+                raise ValueError(
+                    "added boxes collide with excluded names: %s" % sorted(conflicts)
+                )
+        scene = self._scene_with_added(added)
+        cuboids, sources = self._compose(scene, ignore=ignore, allow_empty=allow_empty)
+        self._install(self._scene, cuboids, sources, added=added, ignore=ignore)
+        log.info("Collision world: %s", self.world_summary())
 
     def reset(self):
         """Back to the world loaded at boot: its scene layers and the
         config's layers as loaded then (no file is re-read, so an edit since
         boot does not leak in, and a layer an `ignore=` push left out is
-        back). Also drops any pose cost metric a plan left, and reseeds
-        cuRobo's random generators. The world is exact; plans are only
-        repeatable in practice: after a reset one request usually plans the
+        back) and clears all added boxes. After the world commits, clearing
+        the pose cost metric and reseeding cuRobo are best-effort. Plans
+        are only repeatable in practice: after a reset a request usually plans the
         same trajectory again, but cuRobo v0.7.8's finetune solvers keep the
         last plan's dt (no public call restores it) and its GPU solve is not
         bit-for-bit repeatable, so plans can differ by ~1e-3 rad. The robot
         model and the warmed-up kernels stay.
         """
+        # Not update_world: it refuses a scene with no boxes of its own,
+        # which the boot scene of world_empty.yaml + config layers is. It
+        # was accepted at boot.
         cuboids, sources = self._compose(self._boot_scene, allow_empty=True)
-        if cuboids:
-            # Not update_world: it refuses a scene with no boxes of its own,
-            # which the boot scene of world_empty.yaml + config layers is.
-            # It was accepted at boot, and the layers make the world
-            # non-empty, so cuRobo replaces what it holds.
-            self._install(self._boot_scene, cuboids, sources)
-            log.info("Collision world: %s", self.world_summary())
-        else:
-            # An empty boot world (world_empty.yaml, no config layers):
-            # update_world refuses one, since cuRobo would keep the old
-            # world, so disable every box in cuRobo's cache in place.
-            self._motion_gen.clear_world_cache()
-            self._scene = self._boot_scene
-            self._world_cuboids, self._world_sources = cuboids, sources
-            log.info("Collision world: %s", self.world_summary())
-        self._reset_pose_cost_metric()
-        self._motion_gen.reset(reset_seed=True)
+        self._install(self._boot_scene, cuboids, sources)
+        log.info("Collision world: %s", self.world_summary())
+        try:
+            self._reset_pose_cost_metric()
+        except Exception:
+            log.exception("Boot world installed, but pose cost metric cleanup failed")
+        try:
+            self._motion_gen.reset_seed()
+        except Exception:
+            log.exception("Boot world installed, but reseeding cuRobo failed")
 
     # ----------------------------------------------------------------- queries
     @property
     def scene(self):
-        return self._scene
+        """Scene and added boxes from the last committed snapshot."""
+        return self._scene_with_added(self._added)
 
     @property
     def world_name(self):
@@ -994,11 +1088,13 @@ class CuRoboPlanner:
 
     @property
     def world_boxes(self):
-        """The installed collision world, box by box: [{'name', 'layer',
+        """The last committed collision world, box by box: [{'name', 'layer',
         'dims', 'pose'}]. 'name' is the box's key in the world ('table',
         'obj_mug', 'person/lap'), 'layer' is 'scene' or the layer the box
         comes from, 'dims' are padded, and 'pose' is [x, y, z, qw, qx, qy,
-        qz] in the base frame: the boxes cuRobo was given."""
+        qz] in the base frame. If a backend write and its rollback both
+        fail, the snapshot is retained for diagnostics and collision
+        planning is unavailable until the world is restored."""
         return [
             {
                 "name": key,
@@ -1010,7 +1106,7 @@ class CuRoboPlanner:
         ]
 
     def world_summary(self):
-        """Where the installed world's boxes come from, on one line, e.g.
+        """Sources of the last committed snapshot (see world_boxes), e.g.
         "25 boxes: scene 0 | config layers: platform 16, person 8 | scene
         layers: floor 1"."""
         return summarize(self._world_sources, [layer.name for layer in self._layers])
@@ -1192,6 +1288,8 @@ class CuRoboPlanner:
         joint limits, self-collision, and the CURRENT collision world. The
         detail of an infeasible state names the world boxes it reaches
         into, deepest first."""
+        if not self._world_ready:
+            return False, _WORLD_UNAVAILABLE
         state = self._curobo_state(q)
         try:
             metrics = self._motion_gen.check_constraints(state)
