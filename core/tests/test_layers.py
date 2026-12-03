@@ -2203,14 +2203,14 @@ def test_the_chair_warms_up_in_its_scene_and_then_loads_its_layers(
     # the spheres no joint moves are the ones the generator keeps every layer
     # clear of, and not the one arm_joint_1 swings into the lap
     assert planner._fixed_spheres.tolist() == stand_in.fixed.tolist()
-    # the retract is cuRobo's IK seed, and the start-up log says why it is no
+    # the retract is where cuRobo warms up, and the start-up log says why it is no
     # valid start here: the 5 cm sphere at the lap's centre is in it by its
     # radius and the half-width to the lap's nearest padded face, and reaches
     # the forearms resting just above and behind it
     lap = next(box for box in planner.world_boxes if box["name"] == "person/thighs")
     arms = next(b for b in planner.world_boxes if b["name"] == "person/forearms")
     assert [m for level, m in messages if level == logging.WARNING] == [
-        "the IK seed (retract_config) is not a valid state in this world: "
+        "retract_config (the warm-up start) is not a valid state in this world: "
         "constraint violation at state; collides with person/thighs (%.0f mm), "
         "person/forearms (%.0f mm) — plans still work from valid starts; a "
         "chair seed is #20"

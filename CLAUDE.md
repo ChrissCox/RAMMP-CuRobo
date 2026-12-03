@@ -274,10 +274,25 @@ plus the gripper services (2026-08-24, issue #6).
   `arm_level.urdf` (the node's model in example mode); re-render both from
   the same model, `test_the_examples_urdf_is_the_fixtures_copy` pins them equal.
 - retract_config must stay in the bent-elbow family (arm_joint_3 ≈ π) — the
-  stock retract seeds the opposite family and every crossing plan winds.
-  It is the IK SEED, read back as `planner.retract_pose`. The planner has
+  stock retract is in the opposite family. Read back as
+  `planner.retract_pose`. It is NOT the IK seed of a plan: in cuRobo v0.7.8
+  `plan_single` seeds the goal IK from the start and uses the start as its
+  null-space target (`_solve_ik_from_solve_state`), so retract_config is
+  where warm-up starts (and the graph planner's bias node), nothing more
+  for a plan's goal. The planner has
   no home/start pose of its own: `start` is required on every plan call
   and there is no default to fall back on (issue #6).
+- A pose goal's IK branch is the caller's to steer, with PlanToPose's
+  `preferred_joints` (`plan_to_pose(..., preferred=)`, #81): the goal IK
+  takes it as its null-space target and seeds from \[preferred, start\].
+  cuRobo 0.7.8 has no argument for that, so `_ik_toward` shadows the PRIVATE
+  `MotionGen._solve_ik_from_solve_state` on the instance for that one plan;
+  `test_the_ik_method_preferred_shadows_is_still_upstreams` pins upstream's
+  method (re-derive the override if cuRobo changes). Continuous joints take
+  the 2\*pi winding nearest the start, then clamp (unwound, a start at j3
+  -178.5° vs a preferred +179° failed every plan with DT_EXCEPTION). Trajopt
+  still picks among its 4 IK goals by its own cost, and its null-space term
+  is the start's: a nudge, not a guarantee.
 - `ee_link` is `arm_tool_frame`: 0.120 m beyond the wrist flange (≈ fingertip
   midpoint). Tool corrections (spin 90°, tip 21 mm) are sim-measured and
   ship DISABLED in gen3.yaml until re-measured on the real arm.

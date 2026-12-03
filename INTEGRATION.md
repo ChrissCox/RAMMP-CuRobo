@@ -36,8 +36,18 @@ faster than planned.
 `start` is a required positional argument on both plan calls. The planner
 does not know where the arm is, holds no default pose to fall back on, and
 will not guess — pass the arm's measured joints. `planner.retract_pose` is
-the IK seed read from the robot config; it is a planner parameter, not a
-home, and it is not a substitute for a measurement.
+the robot config's `retract_config`, where cuRobo's warm-up starts; it is
+not a home, not a substitute for a measurement, and not the IK seed of a
+plan (cuRobo seeds a plan's goal IK from the start).
+
+A pose has many joint solutions on the 7-DoF Gen3, and the goal IK prefers
+the one nearest the start. To ask for another branch (elbow, wrist), pass
+`preferred=q` to `plan_to_pose` (PlanToPose's `preferred_joints`): the goal
+IK is pulled toward `q` and seeded from it and the start. A joint whose
+limits span 2*pi or more takes the winding of `q` nearest the start, then
+every joint is clamped into the planning limits. It is a strong nudge, not
+a guarantee: `res.preferred_mismatch_rad` says how far the end landed from
+`q` (largest joint difference, continuous joints modulo 2*pi).
 
 `urdf_path` is REQUIRED: the arm's model as a file, i.e. what
 `/arm/robot_description` carries, written to disk (the ROS node does exactly
@@ -101,6 +111,16 @@ status:
 | `CONSTRAINT_UNSATISFIABLE` | before planning: the start disagrees with the goal on the held components                           |
 | `CONSTRAINT_VIOLATED`      | after planning: a waypoint breaks the hold, or the plan does not end at the goal's full orientation |
 | `BAD_CONSTRAINT`           | a malformed via point, or a hold sent together with a via                                           |
+
+A third optional trailing field, `preferred_joints` (rad, `start_joints`'
+order; empty = none), picks the IK branch the plan should end on, e.g. the
+arm's home configuration when carrying back to home's tool pose. It works
+with a hold. It is a strong nudge, not a guarantee (the pose is still the
+goal), so the success `message` says how far the end landed from it:
+`ending 2.9 deg from preferred_joints` (largest joint). Continuous joints
+take the winding nearest the start, so `+179 deg` and `-181 deg` are the
+same request. A vector of the wrong length or with a non-finite value fails
+the goal.
 
 `PlanToPose.action` has the full contract. `/rammp_curobo/set_world` swaps the
 collision world's scene. Publishing `std_msgs/Empty` on `/reset` puts it back

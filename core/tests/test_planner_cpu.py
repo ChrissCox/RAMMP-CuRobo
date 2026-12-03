@@ -723,3 +723,57 @@ def test_a_robot_dir_never_borrows_data_from_the_cwd(
     (cwd / "pushed.yaml").write_text("base_frame: arm_mount\nobstacles: []\n")
     with pytest.raises(FileNotFoundError, match="pushed.yaml"):
         cpu_planner.update_world("pushed.yaml")
+
+
+# ---------------------------------------------------- preferred joints (#81)
+def test_preferred_takes_the_winding_nearest_the_start(cpu_planner):
+    # gen_1_5, 2026-12-02: the arm at arm_joint_3 = -178.5 deg, home's +179
+    # preferred. Unwound, IK was asked for a configuration a full turn away
+    # and every plan failed (DT_EXCEPTION).
+    d = np.radians
+    start = d([49.7, 14.4, -178.5, -116.6, -117.3, -88.1, 144.1])
+    home = d([27.0, -114.9, 179.0, -125.2, 3.5, -67.6, -16.7])
+    q = cpu_planner._preferred_near(home, start)
+    assert q[2] == pytest.approx(d(-181.0))  # the same angle, the start's winding
+    # every other joint is already nearest the start, and stays put
+    assert np.delete(q, 2) == pytest.approx(np.delete(home, 2))
+    # a value given a turn away comes back too: only the angle matters
+    far = home.copy()
+    far[0] += 2 * np.pi
+    assert cpu_planner._preferred_near(far, start)[0] == pytest.approx(home[0])
+
+
+def test_preferred_is_clamped_into_the_planning_limits(cpu_planner):
+    lo, hi = cpu_planner.joint_limits()["position"]
+    m = cpu_planner.joint_limit_margin_rad
+    start = list(cpu_planner.retract_pose)
+    pref = list(start)
+    pref[1] = hi[1] + 0.3  # arm_joint_2 has limits: clamped, not wound
+    pref[6] = hi[6] + 0.3  # continuous, past the limit: wound back near the start
+    q = cpu_planner._preferred_near(pref, start)
+    assert q[1] == pytest.approx(hi[1] - m)
+    assert q[6] == pytest.approx(pref[6] - 2 * np.pi)
+    pref[6] = start[6] = hi[6] - 0.05  # inside the margin of a continuous limit
+    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(hi[6] - m)
+
+
+def test_distance_to_preferred_compares_continuous_joints_mod_2pi(cpu_planner):
+    d = np.radians
+    pref = d([27.0, -114.9, 179.0, -125.2, 3.5, -67.6, -16.7])
+    end = pref + d([1.0, -2.0, -360.0, 0.0, 0.0, 0.5, 0.0])  # j3 at -181 deg
+    assert cpu_planner._wound_distance(end, pref) == pytest.approx(d(2.0))
+    end[1] = pref[1] + 2 * np.pi  # a limited joint has no other winding
+    assert cpu_planner._wound_distance(end, pref) == pytest.approx(2 * np.pi)
+
+
+@pytest.mark.parametrize(
+    "pref, why",
+    [([0.0] * 6, "6 values for 7 joints"), ([float("nan")] + [0.0] * 6, "non-finite")],
+)
+def test_a_bad_preferred_is_refused_before_curobo(cpu_planner, pref, why):
+    # cpu_planner has no cuRobo: reaching it would raise, not refuse
+    res = cpu_planner.plan_to_pose(
+        [0.4, 0.0, 0.3], [0, 0, 0, 1], cpu_planner.retract_pose, preferred=pref
+    )
+    assert not res.success and res.status == "BAD_PREFERRED"
+    assert why in res.error

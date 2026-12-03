@@ -25,8 +25,8 @@ layers: []                           # obstacle layer files composed into EVERY
 joint_names: [arm_joint_1, arm_joint_2, arm_joint_3, arm_joint_4, arm_joint_5, arm_joint_6, arm_joint_7]
 
 # No home/start pose here on purpose: the planner is told where to start on
-# every call (issue #6). The IK seed lives in the robot YAML's
-# retract_config, baked by scripts/bake_robot_config.py.
+# every call (issue #6). The robot YAML's retract_config, baked by
+# scripts/bake_robot_config.py, is only where warm-up starts.
 
 planner:
   interpolation_dt: 0.02             # dense waypoints replay smoothest on the JTC

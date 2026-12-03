@@ -28,6 +28,7 @@ Jetson-specific decisions inherited from RAMMP-Kinova's field notes (do not
     buffers are padded and a stale tail is the violent-motion failure mode.
 """
 
+import contextlib
 import logging
 import math
 import time
@@ -145,9 +146,10 @@ class CuRoboPlanner:
         self.base_frame = str(self._robot_cfg["kinematics"]["base_link"])
         # The link plan_to_pose goals and fk() poses are for (arm_tool_frame).
         self.ee_link = str(self._robot_cfg["kinematics"]["ee_link"])
-        # The IK seed / null-space reference, in controller order. A planner
-        # fact (it fixes the elbow family), NOT a statement about where the
-        # arm belongs — this planner has no such opinion (issue #6).
+        # retract_config, in controller order: where warm-up plans from. NOT
+        # the IK seed of a plan (cuRobo seeds a plan's goal IK from the start;
+        # plan_to_pose's `preferred` replaces that), and NOT a statement about
+        # where the arm belongs — this planner has no such opinion (issue #6).
         cspace = self._robot_cfg["kinematics"]["cspace"]
         # The controller's joint order: the config's, which must name the
         # robot file's joints, or the robot file's own order when it names none.
@@ -280,7 +282,7 @@ class CuRoboPlanner:
         ok, detail = self.check_state_valid(self.retract_pose)
         if not ok:
             log.warning(
-                "the IK seed (retract_config) is not a valid state in this "
+                "retract_config (the warm-up start) is not a valid state in this "
                 "world: %s — plans still work from valid starts; a chair seed "
                 "is #20",
                 detail,
@@ -366,6 +368,7 @@ class CuRoboPlanner:
         apply_tool_correction=None,
         constraint=None,
         via=None,
+        preferred=None,
     ):
         """Plan a collision-free trajectory to an end-effector pose.
 
@@ -389,12 +392,34 @@ class CuRoboPlanner:
             BAD_CONSTRAINT: cuRobo's approach metric zeroes the per-step
             pose cost before tstep_fraction, so the hold would not be
             applied for most of the path.
+        preferred: joint positions in controller order the plan should END
+            near: the goal's IK is pulled toward them (its null-space
+            target) and seeded from them and the start, instead of from the
+            start alone. A strong nudge, not a guarantee: the pose is the
+            goal, and trajopt picks among its IK goals by its own cost, which
+            still favours the start. A joint whose limits
+            span 2*pi or more takes the 2*pi winding nearest the start;
+            every joint is then clamped into the planning limits. The
+            result's preferred_mismatch_rad says how close the end came.
+            None = the start, cuRobo's own.
         """
         t0 = time.monotonic()
         try:
             self._pose_cost_kwargs(constraint, via)
         except ValueError as exc:
             return PlanResult.failure("BAD_CONSTRAINT", str(exc))
+        if preferred is not None:
+            preferred = [float(v) for v in preferred]
+            if len(preferred) != len(self.joint_names):
+                return PlanResult.failure(
+                    "BAD_PREFERRED",
+                    "preferred has %d values for %d joints"
+                    % (len(preferred), len(self.joint_names)),
+                )
+            if not all(math.isfinite(v) for v in preferred):
+                return PlanResult.failure(
+                    "BAD_PREFERRED", "preferred contains a non-finite value"
+                )
         if quat_order == "xyzw":
             wxyz = geometry.xyzw_to_wxyz(quaternion)
         elif quat_order == "wxyz":
@@ -420,6 +445,8 @@ class CuRoboPlanner:
         start, err = self._clamp_to_limits(start, "start")
         if err is not None:
             return PlanResult.failure(*err)
+        if preferred is not None:
+            preferred = self._preferred_near(preferred, start)
 
         # Refuse a self-contradictory request BEFORE planning. cuRobo does
         # not check a base-frame hold's start itself, so without this a
@@ -443,9 +470,10 @@ class CuRoboPlanner:
                 # the generators AND the graph planner's roadmap, which
                 # otherwise carries over from earlier plans
                 self._motion_gen.reset(reset_seed=True)
-            result = self._motion_gen.plan_single(
-                start_state, goal, self._plan_config(constraint, via)
-            )
+            with self._ik_toward(preferred):
+                result = self._motion_gen.plan_single(
+                    start_state, goal, self._plan_config(constraint, via)
+                )
         except Exception as exc:
             # cuRobo resets the pose cost metric only on a normal return, so
             # a raise would leave this plan's hold or via in the rollouts and
@@ -468,9 +496,12 @@ class CuRoboPlanner:
         # A plan that ends on the branch can only have detoured, not wound.
         # 'js' only: 'auto' could fall back into this path. A success without
         # final_joints (a subclass's _finish may return one) has no branch.
+        # With a preferred configuration the branch is ITS (it is wound
+        # nearest the start), so a plan that ends on it is left alone.
         if out.success and out.final_joints is not None:
             final = [float(v) for v in out.final_joints]
-            if self._nearest_branch(final, start) != final:
+            branch = start if preferred is None else preferred
+            if self._nearest_branch(final, branch) != final:
                 held = (constraint is not None and constraint.is_active()) or (
                     via is not None and via.is_active()
                 )
@@ -486,6 +517,10 @@ class CuRoboPlanner:
                     if res.success:
                         res.goal_mismatch_rad = None
                         res.timing = time.monotonic() - t0
+                        if preferred is not None:
+                            res.preferred_mismatch_rad = self._wound_distance(
+                                res.final_joints, preferred
+                            )
                         return res
                     out.error = (
                         "plan ends on a 2*pi branch away from the start (it "
@@ -503,7 +538,85 @@ class CuRoboPlanner:
                 return PlanResult.failure(
                     "CONSTRAINT_VIOLATED", bad, timing=time.monotonic() - t0
                 )
+        if out.success and preferred is not None and out.final_joints is not None:
+            out.preferred_mismatch_rad = self._wound_distance(
+                out.final_joints, preferred
+            )
         return out
+
+    def _preferred_near(self, preferred, start):
+        """`preferred` (controller order, checked) with each joint whose
+        limits span 2*pi or more moved by the 2*pi*k nearest `start`, then
+        clamped into the planning limits (the URDF's narrowed by
+        joint_limit_margin_rad).
+
+        Without the winding, a start at arm_joint_3 = -178.5 deg against a
+        preferred +179 deg asks IK for a configuration a full turn away,
+        and every plan failed (DT_EXCEPTION, gen_1_5, 2026-12-02)."""
+        lo, hi = (np.asarray(v, dtype=float) for v in self.joint_limits()["position"])
+        q = np.asarray(preferred, dtype=float)
+        turns = np.round((np.asarray(start, dtype=float) - q) / (2 * math.pi))
+        q = np.where(hi - lo >= 2 * math.pi, q + 2 * math.pi * turns, q)
+        m = self.joint_limit_margin_rad
+        return np.clip(q, lo + m, hi - m).tolist()
+
+    def _wound_distance(self, q, ref):
+        """The largest joint difference between q and ref, rad; a joint
+        whose limits span 2*pi or more is compared modulo 2*pi."""
+        lo, hi = (np.asarray(v, dtype=float) for v in self.joint_limits()["position"])
+        d = np.asarray(q, dtype=float) - np.asarray(ref, dtype=float)
+        d = np.where(hi - lo >= 2 * math.pi, (d + math.pi) % (2 * math.pi) - math.pi, d)
+        return float(np.abs(d).max())
+
+    @contextlib.contextmanager
+    def _ik_toward(self, preferred):
+        """For the block, plan_single's goal IK takes `preferred`
+        (controller order, from _preferred_near) as its null-space target
+        and seeds from [preferred, start]. None changes nothing.
+
+        cuRobo v0.7.8 has no argument for it: the private
+        MotionGen._solve_ik_from_solve_state hard-codes the start as
+        retract_config and as the one fixed seed (the robot file's
+        retract_config never reaches it). This shadows it on the instance
+        with a copy that differs in those two arguments only, and removes
+        it afterwards, raise or not. test_smoke pins upstream's signature
+        and call: cuRobo 0.8 rewrites them. At most num_ik_seeds seeds go
+        in, and cuRobo pads them to num_ik_seeds with random ones, so the
+        CUDA graphs warm-up recorded keep their shapes."""
+        if preferred is None:
+            yield
+            return
+        mg = self._motion_gen
+        dof = mg._dof
+        target = self._tensor([self._to_curobo_order(preferred)])  # (1, dof)
+        cat = self._torch.cat
+
+        def solve_ik(
+            goal_pose,
+            solve_state,
+            start_state,
+            use_nn_seed,
+            partial_ik_opt,
+            link_poses=None,
+        ):
+            seeds = cat([target, start_state.position.view(1, dof)])
+            return mg.ik_solver.solve_any(
+                solve_state.solve_type,
+                goal_pose,
+                target,
+                seeds[: solve_state.num_ik_seeds].view(1, -1, dof),
+                solve_state.num_trajopt_seeds,
+                solve_state.num_ik_seeds,
+                use_nn_seed,
+                mg.partial_ik_iters if partial_ik_opt else None,
+                link_poses,
+            )
+
+        mg._solve_ik_from_solve_state = solve_ik
+        try:
+            yield
+        finally:
+            del mg._solve_ik_from_solve_state
 
     def _reset_pose_cost_metric(self):
         from curobo.rollout.cost.pose_cost import PoseCostMetric

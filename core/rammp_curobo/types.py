@@ -69,6 +69,10 @@ class PlanResult:
     # blend_legs: per junction, how close the tool comes to that waypoint,
     # m (0 where the trajectory stops on it).
     corners_m: Optional[List[float]] = None
+    # plan_to_pose with `preferred`: how far the end landed from that
+    # configuration, the largest joint difference, rad (a continuous joint's
+    # taken modulo 2*pi).
+    preferred_mismatch_rad: Optional[float] = None
 
     @classmethod
     def failure(cls, status: str, error: str, timing: float = 0.0) -> "PlanResult":

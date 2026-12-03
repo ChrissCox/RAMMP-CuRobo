@@ -432,6 +432,134 @@ def test_winding_under_a_hold_is_warned_not_replanned(planner, monkeypatch):
     assert any("2*pi branch" in w for w in warned), warned
 
 
+# ------------------------------------------------- preferred joints (#81)
+def test_the_ik_method_preferred_shadows_is_still_upstreams():
+    """plan_to_pose(preferred=...) shadows cuRobo's PRIVATE
+    MotionGen._solve_ik_from_solve_state (CuRoboPlanner._ik_toward) with a
+    copy that changes two arguments of its one call. cuRobo 0.8 rewrites it.
+    If this fails, cuRobo changed it, and preferred would silently do
+    nothing or call IK wrongly: re-derive _ik_toward from the new source."""
+    import inspect
+
+    from curobo.wrap.reacher.ik_solver import IKSolver
+    from curobo.wrap.reacher.motion_gen import MotionGen
+
+    method = MotionGen._solve_ik_from_solve_state
+    assert list(inspect.signature(method).parameters) == [
+        "self",
+        "goal_pose",
+        "solve_state",
+        "start_state",
+        "use_nn_seed",
+        "partial_ik_opt",
+        "link_poses",
+    ]
+    body = re.sub(r"\s", "", inspect.getsource(method).split('"""')[2])
+    assert (
+        body
+        == (
+            "newton_iters=None"
+            "ifpartial_ik_opt:newton_iters=self.partial_ik_iters"
+            "ik_result=self.ik_solver.solve_any("
+            "solve_state.solve_type,goal_pose,"
+            "start_state.position.view(-1,self._dof),"  # retract_config
+            "start_state.position.view(-1,1,self._dof),"  # seed_config
+            "solve_state.num_trajopt_seeds,solve_state.num_ik_seeds,"
+            "use_nn_seed,newton_iters,link_poses,)"
+            "returnik_result"
+        )
+    )
+    assert list(inspect.signature(IKSolver.solve_any).parameters) == [
+        "self",
+        "solve_type",
+        "goal_pose",
+        "retract_config",
+        "seed_config",
+        "return_seeds",
+        "num_seeds",
+        "use_nn_seed",
+        "newton_iters",
+        "link_poses",
+    ]
+    # and plan_single's path still calls it
+    assert "self._solve_ik_from_solve_state(" in inspect.getsource(
+        MotionGen._plan_from_solve_state
+    )
+
+
+def _spy_ik(planner, monkeypatch):
+    """Every IKSolver.solve_any call's (retract_config, seed_config, result)."""
+    ik = planner._motion_gen.ik_solver
+    real, calls = ik.solve_any, []
+
+    def spy(*a):
+        res = real(*a)
+        calls.append((a[2].cpu().numpy(), a[3].cpu().numpy(), res))
+        return res
+
+    monkeypatch.setattr(ik, "solve_any", spy)
+    return calls
+
+
+def test_preferred_leads_the_goal_ik_and_the_start_stays_a_seed(planner, monkeypatch):
+    calls = _spy_ik(planner, monkeypatch)
+    start = list(planner.retract_pose)
+    start[0] += 0.5
+    pref = list(planner.retract_pose)
+    pref[2] = pref[2] - 2 * math.pi  # wound back to +pi, nearest the start
+    pos, quat = planner.fk(planner.retract_pose)
+    res = planner.plan_to_pose(pos, quat, start, preferred=pref)
+    assert res.success, res.error
+    retract, seeds, ik = calls[0]
+    want = planner._to_curobo_order(planner.retract_pose)
+    assert retract.shape == (1, 7)
+    assert np.abs(retract[0] - want).max() < 1e-6
+    assert seeds.shape == (1, 2, 7)  # cuRobo pads to num_ik_seeds itself
+    assert np.abs(seeds[0] - [want, planner._to_curobo_order(start)]).max() < 1e-6
+    # the pose is preferred's own, so IK's best solution is preferred itself
+    best = ik.solution.cpu().numpy().reshape(-1, 7)[0]
+    assert np.abs(best - want).max() < math.radians(1)
+    assert "_solve_ik_from_solve_state" not in vars(planner._motion_gen)
+    # without one, cuRobo's own: the start as both
+    calls.clear()
+    assert planner.plan_to_pose(pos, quat, start).success
+    retract, seeds, _ = calls[0]
+    assert np.abs(retract - [planner._to_curobo_order(start)]).max() < 1e-6
+    assert seeds.shape == (1, 1, 7)
+
+
+def test_preferred_picks_the_branch_the_plan_ends_on(planner, monkeypatch):
+    # one plan per request, so the baseline's branch is not luck
+    monkeypatch.setattr(planner, "reseed_each_plan", True)
+    home = list(planner.retract_pose)
+    start = list(np.add(home, np.radians([-60, 0, -90, 0, 0, 0, 0])))
+    pos, quat = planner.fk(home)
+    base = planner.plan_to_pose(pos, quat, start)
+    assert base.success, base.error
+    assert base.preferred_mismatch_rad is None
+    # left to itself, IK ends near the start, on another branch than home's
+    assert planner._wound_distance(base.final_joints, home) > math.radians(30)
+    res = planner.plan_to_pose(pos, quat, start, preferred=home)
+    assert res.success, res.error
+    assert res.preferred_mismatch_rad < math.radians(3)
+    assert res.preferred_mismatch_rad == pytest.approx(
+        planner._wound_distance(res.final_joints, home)
+    )
+
+
+def test_the_ik_override_goes_even_when_curobo_raises(planner, monkeypatch):
+    def boom(*a, **k):
+        assert "_solve_ik_from_solve_state" in vars(planner._motion_gen)
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(planner._motion_gen, "plan_single", boom)
+    start = list(planner.retract_pose)
+    pos, quat = planner.fk(start)
+    res = planner.plan_to_pose(pos, quat, start, preferred=start)
+    assert res.status == "EXCEPTION" and "injected" in res.error
+    assert "_solve_ik_from_solve_state" not in vars(planner._motion_gen)
+
+
 # ------------------------------------------------------------ obstacle layers
 
 
@@ -786,7 +914,7 @@ def test_chair_config_composes_the_layers_and_warms_up_first(chair_planner):
         assert box["dims"] == pytest.approx([d + pad for d in entry["dims"]])
         assert box["pose"] == pytest.approx(entry["position"] + [1, 0, 0, 0])
     # white-box: with config layers, warm-up runs in the scene's own world,
-    # the floor alone, wherever the retract (cuRobo's IK seed) is. On this
+    # the floor alone, wherever the retract (cuRobo's warm-up start) is. On this
     # chair, the arm beside the seat, it is a valid start
     assert chair_planner._warm_boxes == 1
     assert chair_planner.check_state_valid(chair_planner.retract_pose) == (True, "")
