@@ -43,6 +43,9 @@ that heading to the new version and bumps the five places the number lives.
 
 ### Fixed
 
+- **YAML merge lists keep obstacle dimensions stable across PyYAML versions.**
+  Earlier mappings take precedence over later ones, and explicit keys in the
+  obstacle still override merged defaults.
 - **CUDA linear algebra works in the Jetson image**, so the graph planner can
   run there. The jp6/cu126 torch wheel was built against cuSOLVER 11.7.1.2 and
   JetPack ships 11.6.4.69, so every CUDA linalg op (svd, inv, eigh, ...) died at

@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 
 import yaml
+from yaml.constructor import ConstructorError
 
 from rammp_curobo.config import resolve_config
 from rammp_curobo.geometry import euler_deg_to_quat_xyzw
@@ -180,17 +181,73 @@ class _StrictLoader(yaml.SafeLoader):
         self._refuse_duplicate_keys(node, deep)
         return super().construct_mapping(node, deep=deep)
 
+    def flatten_mapping(self, node):
+        """Resolve YAML merge keys with the same precedence on every PyYAML."""
+        merged = []
+        index = 0
+        while index < len(node.value):
+            key, value = node.value[index]
+            if key.tag != "tag:yaml.org,2002:merge":
+                if key.tag == "tag:yaml.org,2002:value":
+                    key.tag = "tag:yaml.org,2002:str"
+                index += 1
+                continue
+
+            # Remove the merge key before following aliases, including self-merges.
+            del node.value[index]
+            if isinstance(value, yaml.MappingNode):
+                sources = [value]
+            elif isinstance(value, yaml.SequenceNode):
+                sources = value.value
+            else:
+                raise ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"expected a mapping or list of mappings for merging, but found {value.id}",
+                    value.start_mark,
+                )
+
+            source_pairs = []
+            for source in sources:
+                if not isinstance(source, yaml.MappingNode):
+                    raise ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"expected a mapping for merging, but found {source.id}",
+                        source.start_mark,
+                    )
+                self.flatten_mapping(source)
+                source_pairs.append(source.value)
+
+            # PyYAML's constructor assigns pairs in order, so earlier sources
+            # must come last, followed by the mapping's own keys.
+            for pairs in reversed(source_pairs):
+                merged.extend(pairs)
+
+        if merged:
+            # Bound repeated alias expansion by retaining only the first and
+            # last occurrence of each node pair. The first preserves dict
+            # insertion order and the last preserves the winning value.
+            last_index = {pair: index for index, pair in enumerate(merged)}
+            seen = set()
+            pairs = []
+            for index, pair in enumerate(merged):
+                if pair not in seen or index == last_index[pair]:
+                    pairs.append(pair)
+                    seen.add(pair)
+            node.value = pairs + node.value
+
     def _refuse_duplicate_keys(self, node, deep):
         """Check `node` and every mapping it merges in, each of them once.
 
-        PyYAML resolves `<<` in place: it copies the merged keys into the
+        The loader resolves `<<` in place: it copies the merged keys into the
         node, after doing the same to the node of each mapping they come
         from. A node rewritten like that holds a key that overrides a merged
         one twice, though it was written once, and it may be rewritten
         before its mapping is constructed. A mapping written under `<<` and
         nowhere else is not constructed at all. So each node is checked the
         first time construction reaches it, by itself or through a merge
-        key: that is before PyYAML rewrites it.
+        key: that is before the loader rewrites it.
         """
         # a node that is no mapping, and a key that cannot be hashed (hence
         # a list, not a set), are PyYAML's to refuse
@@ -201,7 +258,7 @@ class _StrictLoader(yaml.SafeLoader):
         seen = []
         for key_node, value_node in node.value:
             # a key that overrides one it merges in is not written twice. A
-            # second `<<` is: PyYAML merges both, and the keys of the last win
+            # second `<<` is a duplicate key.
             if key_node.tag == "tag:yaml.org,2002:merge":
                 merged = (
                     value_node.value
