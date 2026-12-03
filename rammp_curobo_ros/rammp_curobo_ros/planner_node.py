@@ -698,20 +698,21 @@ class RammpCuroboNode(Node):
                     remove=list(request.remove),
                     replace=request.replace,
                 )
-                response.success = True
-                response.world_boxes = len(self.planner.world_boxes)
-                response.world_capacity = self.planner.collision_cache_obb
-                response.message = self._tag(
-                    "%s (%d of %d)"
-                    % (
-                        self.planner.world_summary(),
-                        response.world_boxes,
-                        response.world_capacity,
-                    )
-                )
             except Exception as exc:
                 response.success = False
                 response.message = self._tag(str(exc))
+                return response
+            response.success = True
+            response.world_boxes = len(self.planner.world_boxes)
+            response.world_capacity = self.planner.collision_cache_obb
+            response.message = self._tag(
+                "%s (%d of %d)"
+                % (
+                    self.planner.world_summary(),
+                    response.world_boxes,
+                    response.world_capacity,
+                )
+            )
         return response
 
     def _reset_cb(self, _msg):

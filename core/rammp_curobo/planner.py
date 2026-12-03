@@ -54,12 +54,14 @@ from rammp_curobo.validate import validate_trajectory
 from rammp_curobo.world import (
     compose_cuboids,
     point_box_distance,
+    select_layers,
     sphere_box_penetration,
     summarize,
     to_world_config,
 )
 
 log = logging.getLogger("rammp_curobo")
+_WORLD_UNAVAILABLE = "collision world unavailable after a backend write failure"
 
 # blend_legs: a leg must start and end slower than this (cuRobo's plans end
 # within about 0.02 rad/s of rest), and start within this of where the one
@@ -183,6 +185,7 @@ class CuRoboPlanner:
         self._boot_scene = self._scene  # what reset() restores
         self._added = ()
         self._world_ignore = ()
+        self._world_ready = True
         # Pure Python, so a bad layer, an overflow or a duplicate box fails
         # here, before any GPU work.
         self._compose(self._scene, allow_empty=True)
@@ -290,8 +293,8 @@ class CuRoboPlanner:
 
     def _compose(self, scene, ignore=frozenset(), layers=None, allow_empty=False):
         """compose_cuboids with this planner's padding, exemptions and cache,
-        and its config layers unless `layers` says otherwise. `allow_empty`
-        is for construction only (world_empty.yaml): never on a push."""
+        and its config layers unless `layers` says otherwise. Pass
+        `allow_empty` for construction or an install that can clear the cache."""
         return compose_cuboids(
             scene,
             padding=self.world_padding,
@@ -392,6 +395,8 @@ class CuRoboPlanner:
             pose cost before tstep_fraction, so the hold would not be
             applied for most of the path.
         """
+        if not self._world_ready:
+            return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
         t0 = time.monotonic()
         try:
             self._pose_cost_kwargs(constraint, via)
@@ -601,6 +606,8 @@ class CuRoboPlanner:
         'js': force native plan_single_js with no fallback (what 'auto'
         tries first).
         """
+        if not self._world_ready:
+            return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
         t0 = time.monotonic()
         q_goal = [float(v) for v in q_goal]
         if len(q_goal) != len(self.joint_names):
@@ -692,6 +699,8 @@ class CuRoboPlanner:
         corners_m on the result: per junction, how close the tool comes to
         the waypoint (0 where it stops).
         """
+        if not self._world_ready:
+            return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
         t0 = time.monotonic()
         n = len(legs)
         if not legs:
@@ -915,17 +924,36 @@ class CuRoboPlanner:
 
     def _install(self, scene, cuboids, sources, *, added=(), ignore=()):
         self._check_fixed_spheres(cuboids, sources, scene)
-        if cuboids:
-            self._motion_gen.update_world(to_world_config(cuboids))
-        else:
-            # An empty update would leave stale boxes enabled in cuRobo.
-            self._motion_gen.clear_world_cache()
-        # only now that cuRobo holds it: a refused world leaves the planner
-        # describing the world cuRobo kept
+        world = to_world_config(cuboids) if cuboids else None
+        try:
+            self._write_world(world)
+        except Exception:
+            # cuRobo can raise after changing part or all of the cache.
+            self._world_ready = False
+            try:
+                previous = self._world_cuboids
+                self._write_world(to_world_config(previous) if previous else None)
+            except Exception as recovery:
+                raise RuntimeError(
+                    "%s: could not restore the previous world: %s"
+                    % (_WORLD_UNAVAILABLE, recovery)
+                ) from recovery
+            self._world_ready = True
+            raise
         self._scene = scene
         self._added = added
         self._world_ignore = ignore
         self._world_cuboids, self._world_sources = cuboids, sources
+        self._world_ready = True
+
+    def _write_world(self, world):
+        if world is None:
+            # An empty load would leave stale boxes enabled. Clearing the
+            # cache alone would leave the roadmap from the old world.
+            self._motion_gen.clear_world_cache()
+            self._motion_gen.reset(reset_seed=False)
+        else:
+            self._motion_gen.update_world(world)
 
     def add_obstacles(self, obstacles):
         """Add boxes to the current scene: the world keeps everything it
@@ -1002,7 +1030,7 @@ class CuRoboPlanner:
             }
             excluded.update(
                 "%s/%s" % (layer.name, box.name)
-                for layer in self._layers + self._scene.layers
+                for layer in select_layers([*self._layers, *self._scene.layers])
                 if layer.name in ignore
                 for box in layer.obstacles
             )
@@ -1248,6 +1276,8 @@ class CuRoboPlanner:
         joint limits, self-collision, and the CURRENT collision world. The
         detail of an infeasible state names the world boxes it reaches
         into, deepest first."""
+        if not self._world_ready:
+            return False, _WORLD_UNAVAILABLE
         state = self._curobo_state(q)
         try:
             metrics = self._motion_gen.check_constraints(state)
