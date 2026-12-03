@@ -753,8 +753,17 @@ def test_preferred_is_clamped_into_the_planning_limits(cpu_planner):
     q = cpu_planner._preferred_near(pref, start)
     assert q[1] == pytest.approx(hi[1] - m)
     assert q[6] == pytest.approx(pref[6] - 2 * np.pi)
-    pref[6] = start[6] = hi[6] - 0.05  # inside the margin of a continuous limit
-    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(hi[6] - m)
+    # the turn nearest the start is past the limit (inside the margin, or
+    # beyond): the next turn in is the same angle, exactly, where clamping
+    # would land up to half a turn off
+    pref[6] = start[6] = hi[6] - 0.05
+    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(
+        pref[6] - 2 * np.pi
+    )
+    start[6], pref[6] = 6.0, 3.0
+    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(3.0)
+    start[6], pref[6] = -6.0, -3.0
+    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(-3.0)
 
 
 def test_distance_to_preferred_compares_continuous_joints_mod_2pi(cpu_planner):

@@ -547,6 +547,39 @@ def test_preferred_picks_the_branch_the_plan_ends_on(planner, monkeypatch):
     )
 
 
+def test_an_end_on_the_starts_winding_is_not_replanned_for_preferred(
+    planner, monkeypatch
+):
+    # IK did not honour the preference: the end is on the start's winding,
+    # more than pi from preferred. Re-winding it would end in the same place,
+    # so there is nothing to replan, and nothing to warn about.
+    start = list(planner.retract_pose)
+    pref = list(start)
+    pref[0] = 3.0
+    _inject_wound_plan(planner, monkeypatch, start, 0, start[0] - 1.0)
+    replans = []
+    monkeypatch.setattr(planner, "plan_to_joints", lambda *a, **k: replans.append(a))
+    pos, quat = planner.fk(start)
+    res = planner.plan_to_pose(pos, quat, start, preferred=pref)
+    assert res.success and not replans and res.error is None
+    # measured to the values given, modulo 2*pi: 4 rad apart is 2*pi - 4
+    assert res.preferred_mismatch_rad == pytest.approx(2 * math.pi - 4.0, abs=1e-6)
+
+
+def test_an_end_wound_off_start_and_preferred_is_still_replanned(planner, monkeypatch):
+    # #14 still applies with a preferred configuration: an end a turn away
+    # from both is re-wound, the short way, onto the same configuration
+    start = list(planner.retract_pose)
+    start[2] = -math.pi
+    _inject_wound_plan(planner, monkeypatch, start, 2, math.pi)
+    pos, quat = planner.fk(start)
+    res = planner.plan_to_pose(pos, quat, start, preferred=start)
+    assert res.success, res.error
+    q = res.joint_traj.positions
+    assert np.abs(np.diff(q[:, 2])).sum() < 0.2  # no winding
+    assert res.preferred_mismatch_rad < 0.05
+
+
 def test_the_ik_override_goes_even_when_curobo_raises(planner, monkeypatch):
     def boom(*a, **k):
         assert "_solve_ik_from_solve_state" in vars(planner._motion_gen)

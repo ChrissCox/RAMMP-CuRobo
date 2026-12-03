@@ -117,7 +117,7 @@ def test_no_preferred_joints_plans_as_before(tmp_path):
     res = RammpCuroboNode._plan_to_pose_cb(node, handle)
     assert handle.outcome == "succeeded" and res.success
     assert node.planner.calls == [None]
-    assert _logged_goal(tmp_path)["preferred_joints"] is None
+    assert "preferred_joints" not in _logged_goal(tmp_path)
     assert "preferred" not in res.message
 
 

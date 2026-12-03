@@ -513,8 +513,9 @@ class RammpCuroboNode(Node):
             # replay plans without them: it skips a request that had either
             "constraint": constraint is not None and constraint.is_active(),
             "via": via is not None and via.is_active(),
-            "preferred_joints": preferred,
         }
+        if preferred is not None:
+            goal["preferred_joints"] = preferred
         res = self._plan(
             lambda q: self.planner.plan_to_pose(
                 pos, quat, start=q, constraint=constraint, via=via, preferred=preferred

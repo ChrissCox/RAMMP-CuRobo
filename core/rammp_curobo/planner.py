@@ -400,7 +400,8 @@ class CuRoboPlanner:
             still favours the start. A joint whose limits
             span 2*pi or more takes the 2*pi winding nearest the start;
             every joint is then clamped into the planning limits. The
-            result's preferred_mismatch_rad says how close the end came.
+            result's preferred_mismatch_rad says how close the end came to
+            the values given (continuous joints modulo 2*pi).
             None = the start, cuRobo's own.
         """
         t0 = time.monotonic()
@@ -445,6 +446,7 @@ class CuRoboPlanner:
         start, err = self._clamp_to_limits(start, "start")
         if err is not None:
             return PlanResult.failure(*err)
+        asked = preferred  # what the caller sent: the mismatch is measured to it
         if preferred is not None:
             preferred = self._preferred_near(preferred, start)
 
@@ -496,12 +498,14 @@ class CuRoboPlanner:
         # A plan that ends on the branch can only have detoured, not wound.
         # 'js' only: 'auto' could fall back into this path. A success without
         # final_joints (a subclass's _finish may return one) has no branch.
-        # With a preferred configuration the branch is ITS (it is wound
-        # nearest the start), so a plan that ends on it is left alone.
+        # The replan only re-winds: it ends in the same physical configuration,
+        # so it cannot undo a preferred configuration's IK branch. A plan that
+        # ends on the preferred configuration's winding is still left alone.
         if out.success and out.final_joints is not None:
             final = [float(v) for v in out.final_joints]
-            branch = start if preferred is None else preferred
-            if self._nearest_branch(final, branch) != final:
+            if self._nearest_branch(final, start) != final and (
+                preferred is None or self._nearest_branch(final, preferred) != final
+            ):
                 held = (constraint is not None and constraint.is_active()) or (
                     via is not None and via.is_active()
                 )
@@ -517,9 +521,9 @@ class CuRoboPlanner:
                     if res.success:
                         res.goal_mismatch_rad = None
                         res.timing = time.monotonic() - t0
-                        if preferred is not None:
+                        if asked is not None:
                             res.preferred_mismatch_rad = self._wound_distance(
-                                res.final_joints, preferred
+                                res.final_joints, asked
                             )
                         return res
                     out.error = (
@@ -538,27 +542,28 @@ class CuRoboPlanner:
                 return PlanResult.failure(
                     "CONSTRAINT_VIOLATED", bad, timing=time.monotonic() - t0
                 )
-        if out.success and preferred is not None and out.final_joints is not None:
-            out.preferred_mismatch_rad = self._wound_distance(
-                out.final_joints, preferred
-            )
+        if out.success and asked is not None and out.final_joints is not None:
+            out.preferred_mismatch_rad = self._wound_distance(out.final_joints, asked)
         return out
 
     def _preferred_near(self, preferred, start):
         """`preferred` (controller order, checked) with each joint whose
-        limits span 2*pi or more moved by the 2*pi*k nearest `start`, then
-        clamped into the planning limits (the URDF's narrowed by
-        joint_limit_margin_rad).
+        limits span 2*pi or more moved by the 2*pi*k nearest `start` (or the
+        next turn in, where that one is past a limit), then clamped into
+        the planning limits (the URDF's narrowed by joint_limit_margin_rad).
 
         Without the winding, a start at arm_joint_3 = -178.5 deg against a
         preferred +179 deg asks IK for a configuration a full turn away,
         and every plan failed (DT_EXCEPTION, gen_1_5, 2026-12-02)."""
         lo, hi = (np.asarray(v, dtype=float) for v in self.joint_limits()["position"])
+        m = self.joint_limit_margin_rad
+        lo, hi, wraps = lo + m, hi - m, hi - lo >= 2 * math.pi
         q = np.asarray(preferred, dtype=float)
         turns = np.round((np.asarray(start, dtype=float) - q) / (2 * math.pi))
-        q = np.where(hi - lo >= 2 * math.pi, q + 2 * math.pi * turns, q)
-        m = self.joint_limit_margin_rad
-        return np.clip(q, lo + m, hi - m).tolist()
+        q = np.where(wraps, q + 2 * math.pi * turns, q)
+        q = np.where(wraps & (q > hi), q - 2 * math.pi, q)
+        q = np.where(wraps & (q < lo), q + 2 * math.pi, q)
+        return np.clip(q, lo, hi).tolist()
 
     def _wound_distance(self, q, ref):
         """The largest joint difference between q and ref, rad; a joint
