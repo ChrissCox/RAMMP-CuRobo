@@ -4,7 +4,7 @@ Standalone cuRobo planning for the RAMMP Kinova Gen3 7-DoF (+ Robotiq
 2F-85): a planning SERVICE — start config + end position in, collision-free
 joint trajectory out — plus one plan-only showcase (`tour_demo`). Parts:
 `core/` (pip `rammp-curobo`, pure Python, NO ROS imports — keep it that
-way), `rammp_curobo_interfaces/` (rosidl, dependency-free by policy),
+way), `rammp_curobo_interfaces/` (rosidl, with shared arm collision boxes),
 `rammp_curobo_ros/` (ament_python node), `docker/` (the service
 containerized for other RAMMP codebases), `docs/ROBOT_DATA.md` (the
 robot-data contract), `sim/mebot_sim/` (the MEBot

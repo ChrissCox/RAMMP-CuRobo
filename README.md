@@ -21,7 +21,7 @@ core/                     Layer 1 — pip package `rammp-curobo`: pure-Python
                           cuRobo wrapper, NO ROS imports (the shipped
                           examples only; the robot model is a URDF path
                           you pass)
-rammp_curobo_interfaces/  ROS 2 action/srv definitions (dependency-free)
+rammp_curobo_interfaces/  ROS 2 action/srv definitions (with shared arm collision boxes)
 rammp_curobo_ros/         Layer 2 — plan-only planner node + tour_demo
                           (the showcase: 4 random points chain-planned
                           into one merged trajectory; nothing moves)
