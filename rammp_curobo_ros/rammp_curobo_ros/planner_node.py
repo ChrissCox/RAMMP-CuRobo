@@ -96,6 +96,16 @@ ROBOT_DESCRIPTION_TOPIC = "/arm/robot_description"
 EXAMPLE_CONFIG = "example:gen3.yaml"
 EXAMPLE_URDF = "example:arm_level.urdf"
 EXAMPLE_MARKER = "(example robot)"
+
+# How long an action server keeps a finished goal for a client that has not
+# asked for its result yet. rclpy's default is 900 s, and every request then
+# slows with the goals served in the last 15 minutes (#78: about 1 ms per 100
+# on a desktop; an Orin blend check went 34 -> 219 ms after 60 fridge opens).
+# A client asks for the result when its goal is accepted, so the request is
+# waiting when the plan ends and no result is fetched late; 10 s covers a
+# client that asks after the fact, and holds a burst of 50 goals a second to
+# 500 kept goals.
+RESULT_TIMEOUT_S = 10
 # What robot_state_publisher latches with: a later subscriber still gets it.
 MODEL_QOS = QoSProfile(
     depth=1,
@@ -339,6 +349,7 @@ class RammpCuroboNode(Node):
             "~/plan_to_pose",
             self._plan_to_pose_cb,
             callback_group=self._cb,
+            result_timeout=RESULT_TIMEOUT_S,
         )
         ActionServer(
             self,
@@ -346,6 +357,7 @@ class RammpCuroboNode(Node):
             "~/plan_to_joints",
             self._plan_to_joints_cb,
             callback_group=self._cb,
+            result_timeout=RESULT_TIMEOUT_S,
         )
         ActionServer(
             self,
@@ -353,6 +365,7 @@ class RammpCuroboNode(Node):
             "~/blend",
             self._blend_cb,
             callback_group=self._cb,
+            result_timeout=RESULT_TIMEOUT_S,
         )
         self.create_service(
             SetWorld, "~/set_world", self._set_world_cb, callback_group=self._cb
