@@ -763,6 +763,23 @@ def test_strict_loader_changes_nothing_else_about_yaml(tmp_path):
             load_layer(path)
 
 
+def test_merge_precedence_with_repeated_alias(tmp_path):
+    path = tmp_path / "layer.yaml"
+    path.write_text(
+        "layer: block\n"
+        "meta:\n"
+        "  base: &base {position: [0, 0, 0], dims: [1, 1, 1]}\n"
+        "  wide: &wide {<<: *base, dims: [2, 2, 2]}\n"
+        "obstacles:\n"
+        "  - {<<: [*base, *wide, *base], name: cube}\n"
+        "  - {<<: [*base, *wide, *base], name: long, dims: [1, 1, 3]}\n"
+    )
+
+    cube, long_box = load_layer(path).obstacles
+    assert cube.dims == [1.0, 1.0, 1.0]
+    assert long_box.dims == [1.0, 1.0, 3.0]
+
+
 def test_scene_layers_resolve_next_to_the_scene_and_never_from_cwd(
     tmp_path, monkeypatch
 ):
