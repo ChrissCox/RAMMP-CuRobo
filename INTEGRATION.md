@@ -188,7 +188,6 @@ added boxes. A successful `set_world` or a planner restart also clears them.
 In Python, use `planner.update_scene(boxes, replace=True)`, then
 `planner.update_scene([door], remove=["handle"])`.
 
-
 ### Through several goals without stopping: `/rammp_curobo/blend`
 
 Plan each leg with `plan_to_pose` / `plan_to_joints`, each from the last point

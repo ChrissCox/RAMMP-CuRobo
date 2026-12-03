@@ -721,7 +721,9 @@ class RammpCuroboNode(Node):
             try:
                 self.planner.reset()
             except Exception as exc:
-                self.get_logger().error("Boot collision world install failed — %s" % exc)
+                self.get_logger().error(
+                    "Boot collision world install failed — %s" % exc
+                )
                 return
             self.get_logger().info(
                 "Boot collision world installed — %s" % self.planner.world_summary()

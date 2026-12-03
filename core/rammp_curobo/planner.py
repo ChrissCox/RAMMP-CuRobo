@@ -1008,7 +1008,8 @@ class CuRoboPlanner:
         for box in boxes:
             if not all(d > 0 for d in box.dims):
                 raise ValueError(
-                    "box %r: 'dims' must be greater than 0, got %r" % (box.name, box.dims)
+                    "box %r: 'dims' must be greater than 0, got %r"
+                    % (box.name, box.dims)
                 )
         return boxes
 

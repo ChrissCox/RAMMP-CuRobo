@@ -319,12 +319,18 @@ def test_reset_commits_boot_world_despite_housekeeping_failure(
 # ---- update_scene: the shared pool of added boxes (#53)
 
 
-def test_update_scene_moves_and_removes_boxes_from_add_obstacles(cpu_planner, world_sent):
+def test_update_scene_moves_and_removes_boxes_from_add_obstacles(
+    cpu_planner, world_sent
+):
     cpu_planner.update_world([_box("table")])
     cpu_planner.add_obstacles([_box("door"), _box("handle")])
     moved = dict(_box("door", x=0.7), rpy_deg=[0, 0, 90], dims=[0.1, 0.2, 0.3])
     cpu_planner.update_scene([moved], remove=["handle"])
-    assert world_sent == [{"obj_table"}, {"obj_table", "door", "handle"}, {"obj_table", "door"}]
+    assert world_sent == [
+        {"obj_table"},
+        {"obj_table", "door", "handle"},
+        {"obj_table", "door"},
+    ]
     door = next(b for b in cpu_planner.world_boxes if b["name"] == "door")
     assert door["pose"] == pytest.approx([0.7, 0, 0.3, 0.5**0.5, 0, 0, 0.5**0.5])
     assert door["dims"] == pytest.approx(
@@ -416,7 +422,9 @@ def test_backend_write_failure_restores_world_or_blocks_planning(
         assert world_sent[-1] == {"obj_table"}
 
 
-def test_update_scene_preserves_exclusions_and_reserves_prop_names(cpu_planner, world_sent):
+def test_update_scene_preserves_exclusions_and_reserves_prop_names(
+    cpu_planner, world_sent
+):
     cpu_planner.update_world([_box("table"), _box("mug")], ignore=["mug"])
     cpu_planner.update_scene([_box("door")], replace=True)
     assert world_sent[-1] == {"obj_table", "door"}
@@ -425,7 +433,9 @@ def test_update_scene_preserves_exclusions_and_reserves_prop_names(cpu_planner, 
     assert len(world_sent) == 2
 
 
-def test_excluded_layer_reserves_only_the_effective_copy(cpu_planner, world_sent, tmp_path):
+def test_excluded_layer_reserves_only_the_effective_copy(
+    cpu_planner, world_sent, tmp_path
+):
     path = tmp_path / "person.yaml"
     configured_box = Obstacle(_box("original"))
     cpu_planner._layers = [Layer("person", True, [configured_box], path)]
@@ -499,7 +509,9 @@ def _chair(monkeypatch, urdf_level, layers=True):
     return chair, _stub_world(chair, monkeypatch)
 
 
-def test_scene_edit_preserves_layers_and_refuses_their_box_names(monkeypatch, urdf_level):
+def test_scene_edit_preserves_layers_and_refuses_their_box_names(
+    monkeypatch, urdf_level
+):
     chair, sent = _chair(monkeypatch, urdf_level)
     layers = {b["name"] for b in chair.world_boxes}
     layer_box = next(iter(layers))
