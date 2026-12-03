@@ -92,9 +92,10 @@ ApproachVia approach_via
 # message says how far the end landed from it (max joint difference, deg).
 #
 # WINDING: a joint whose limits span 2*pi or more (the Gen3's joints 1, 3, 5
-# and 7) takes the value 2*pi*k from the one given that is nearest the start,
-# so +179 deg and -181 deg ask for the same thing. Every value is then
-# clamped to the planning limits.
+# and 7) takes the value 2*pi*k from the one given that is nearest the start
+# (or the next turn in, if that one is past a limit), so +179 deg and
+# -181 deg ask for the same thing. Every value is then clamped to the
+# planning limits.
 #
 # Empty (the default) = no preference: exactly the behaviour before this
 # field existed. A non-empty vector of the wrong length or with a non-finite
