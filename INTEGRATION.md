@@ -59,7 +59,8 @@ and `pip install --user --no-build-isolation -e <repo>/core`.
 
 ## Over ROS 2 (planning)
 
-Depend on `rammp_curobo_interfaces` (dependency-free rosidl package). With
+Depend on `rammp_curobo_interfaces`. Its shared arm interface dependency
+comes from the version pinned in `rammp.repos`. With
 the planner node running (`ros2 launch rammp_curobo_ros planner.launch.py`;
 it needs `arm_state_publisher` latching `/arm/robot_description` in the same
 domain, and exits 1 without it — see the README):
@@ -147,7 +148,8 @@ In Python the same is `planner.add_obstacles([{'name', 'position', 'dims', 'rpy_
 ### Editing added boxes: `/rammp_curobo/update_scene`
 
 `rammp_curobo_interfaces/srv/UpdateScene` edits the shared pool of added
-boxes, including boxes sent through `add_obstacles`. With `replace: true`,
+boxes, using the same `rammp_arm_interfaces/msg/CollisionBox` type as
+`add_obstacles`. With `replace: true`,
 `boxes` becomes the entire pool and `remove` must be empty. With
 `replace: false`, each box in `boxes` updates an existing added box by
 name, and names in `remove` are deleted. Each name can occur once per
@@ -317,9 +319,8 @@ they cost. For a caller:
 - **The dependency arrow points one way.** Your package depends on
   `rammp_curobo_interfaces` (`update_scene` included; and
   `rammp_arm_interfaces` for `add_obstacles`);
-  this repo depends on nothing of yours. It uses the shared
-  `rammp_arm_interfaces` only to serve `AddObstacles`, and calls nothing of
-  the arm's. If you find yourself adding your driver's package or IDL to
+  this repo uses the shared `rammp_arm_interfaces` for obstacle messages
+  and calls no arm APIs. If you find yourself adding your driver's package or IDL to
   `rammp_curobo_ros/package.xml`, the design has gone wrong — see issue #6.
 - **No mutual-exclusion problem to solve.** This planner never claims the
   arm, a `/controller_manager`, or a gripper, so it can run alongside any

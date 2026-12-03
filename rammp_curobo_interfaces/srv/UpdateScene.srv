@@ -7,7 +7,7 @@ string frame_id     # the planning frame, arm_mount on RAMMP's robots
 # False: update existing added boxes in boxes and drop those in remove.
 # Scene and layer boxes cannot be edited. Names must be unique in the request.
 bool replace
-SceneBox[] boxes
+rammp_arm_interfaces/CollisionBox[] boxes
 string[] remove     # names of added boxes; only with replace false
 ---
 bool success

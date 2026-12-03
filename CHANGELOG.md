@@ -28,10 +28,8 @@ that heading to the new version and bumps the five places the number lives.
   empty replacement clears it. `set_world` and `/reset` also clear it.
   Wait for a successful reply before sending a plan goal. The reply includes
   `world_boxes` and `world_capacity`. The Python API is
-  `CuRoboPlanner.update_scene(boxes, remove, replace)`. New service and
-  message: MINOR.
-- **`bench/scene_bench.py`**: what a scene costs through a world file against
-  `update_scene`, and whether the two worlds plan alike. Not in the image.
+  `CuRoboPlanner.update_scene(boxes, remove, replace)`. The new service uses
+  the shared `rammp_arm_interfaces/msg/CollisionBox` type. New service: MINOR.
 - **`rammp_curobo_ros` depends on `rammp_arm_interfaces`**, the shared contract
   in rammp-interfaces-ros2, for `AddObstacles`; it serves that service and
   calls nothing of the arm's. `rammp.repos` pins it at v2.2.0 (import into `deps/` with

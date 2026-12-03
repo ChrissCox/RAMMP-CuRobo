@@ -14,7 +14,7 @@ rclpy = pytest.importorskip("rclpy", reason="ROS 2 not sourced")
 from geometry_msgs.msg import Point, Pose, Quaternion, Vector3  # noqa: E402
 
 import rammp_curobo  # noqa: E402
-from rammp_curobo_interfaces.msg import SceneBox  # noqa: E402
+from rammp_arm_interfaces.msg import CollisionBox  # noqa: E402
 from rammp_curobo_interfaces.srv import UpdateScene  # noqa: E402
 
 from rammp_curobo_ros import planner_node  # noqa: E402
@@ -51,7 +51,7 @@ def node(monkeypatch, domain_id):
 
 
 def _box(name, xyz=(0.5, 0.0, 0.3), q=(0.0, 0.0, 0.0, 1.0), dims=(0.1, 0.2, 0.3)):
-    return SceneBox(
+    return CollisionBox(
         name=name,
         pose=Pose(
             position=Point(x=xyz[0], y=xyz[1], z=xyz[2]),

@@ -126,9 +126,11 @@ jobs:
           . install/setup.sh
           python3 -c "
           from rammp_curobo_interfaces.action import PlanToJoints, PlanToPose
-          from rammp_curobo_interfaces.srv import SetWorld
+          from rammp_curobo_interfaces.srv import SetWorld, UpdateScene
+          from rammp_arm_interfaces.msg import CollisionBox
           from rammp_arm_interfaces.srv import AddObstacles
-          print('IDL OK:', PlanToPose, PlanToJoints, SetWorld, AddObstacles)
+          assert isinstance(UpdateScene.Request(boxes=[CollisionBox()]).boxes[0], CollisionBox)
+          print('IDL OK:', PlanToPose, PlanToJoints, SetWorld, UpdateScene, AddObstacles)
           "
 
       - name: Node tests

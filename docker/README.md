@@ -183,8 +183,8 @@ sheppy does not restart it: after fixing `arm_state_publisher`, restart the plan
 
 ## Client side (your codebase)
 
-Build `rammp_curobo_interfaces` in your workspace (copy the package or add
-this repo to your `src/`; it is dependency-free rosidl by design), then:
+Build `rammp_curobo_interfaces` in your workspace with its
+`rammp_arm_interfaces` dependency from the pin in `rammp.repos`, then:
 
 ```python
 import rclpy
