@@ -551,8 +551,8 @@ def test_an_end_on_the_starts_winding_is_not_replanned_for_preferred(
     planner, monkeypatch
 ):
     # IK did not honour the preference: the end is on the start's winding,
-    # more than pi from preferred. Re-winding it would end in the same place,
-    # so there is nothing to replan, and nothing to warn about.
+    # more than pi from preferred. The branch check is the start's, as
+    # without a preference, so there is nothing to replan or warn about.
     start = list(planner.retract_pose)
     pref = list(start)
     pref[0] = 3.0
@@ -566,9 +566,9 @@ def test_an_end_on_the_starts_winding_is_not_replanned_for_preferred(
     assert res.preferred_mismatch_rad == pytest.approx(2 * math.pi - 4.0, abs=1e-6)
 
 
-def test_an_end_wound_off_start_and_preferred_is_still_replanned(planner, monkeypatch):
+def test_an_end_wound_off_the_start_is_still_replanned(planner, monkeypatch):
     # #14 still applies with a preferred configuration: an end a turn away
-    # from both is re-wound, the short way, onto the same configuration
+    # from the start is re-wound, the short way, onto the same configuration
     start = list(planner.retract_pose)
     start[2] = -math.pi
     _inject_wound_plan(planner, monkeypatch, start, 2, math.pi)

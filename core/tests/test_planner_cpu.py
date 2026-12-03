@@ -760,10 +760,10 @@ def test_preferred_is_clamped_into_the_planning_limits(cpu_planner):
     assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(
         pref[6] - 2 * np.pi
     )
-    start[6], pref[6] = 6.0, 3.0
-    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(3.0)
-    start[6], pref[6] = -6.0, -3.0
-    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(-3.0)
+    start[6], pref[6] = 6.0, 2.7  # nearest the start: 8.98, past the limit
+    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(2.7)
+    start[6], pref[6] = -6.0, -2.7
+    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(-2.7)
 
 
 def test_distance_to_preferred_compares_continuous_joints_mod_2pi(cpu_planner):

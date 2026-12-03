@@ -498,14 +498,13 @@ class CuRoboPlanner:
         # A plan that ends on the branch can only have detoured, not wound.
         # 'js' only: 'auto' could fall back into this path. A success without
         # final_joints (a subclass's _finish may return one) has no branch.
-        # The replan only re-winds: it ends in the same physical configuration,
-        # so it cannot undo a preferred configuration's IK branch. A plan that
-        # ends on the preferred configuration's winding is still left alone.
+        # With a preferred configuration this is unchanged on purpose: the
+        # replan only re-winds, to the same physical configuration, so it
+        # cannot undo the preferred IK branch, and _nearest_branch never
+        # re-winds past a limit (where _preferred_near took the next turn in).
         if out.success and out.final_joints is not None:
             final = [float(v) for v in out.final_joints]
-            if self._nearest_branch(final, start) != final and (
-                preferred is None or self._nearest_branch(final, preferred) != final
-            ):
+            if self._nearest_branch(final, start) != final:
                 held = (constraint is not None and constraint.is_active()) or (
                     via is not None and via.is_active()
                 )
