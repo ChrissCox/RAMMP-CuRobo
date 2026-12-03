@@ -207,6 +207,7 @@ def _stub_world(planner, monkeypatch):
     planner._motion_gen = types.SimpleNamespace(
         update_world=lambda wc: sent.append(set(wc.cuboid)),
         reset=lambda reset_seed: None,
+        reset_seed=lambda: None,
     )
     planner._reset_pose_cost_metric = lambda: None
     return sent
@@ -277,6 +278,42 @@ def test_reset_drops_added_obstacles(cpu_planner, world_sent):
     cpu_planner.reset()
     assert [o.name for o in cpu_planner.scene.obstacles] == boot
     assert "mug" not in world_sent[-1]
+
+
+@pytest.mark.parametrize("failure", ["pose cost metric", "reseed"])
+def test_reset_commits_boot_world_despite_housekeeping_failure(
+    cpu_planner, world_sent, monkeypatch, caplog, failure
+):
+    boot, _ = cpu_planner._compose(cpu_planner.scene, allow_empty=True)
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.add_obstacles([_box("door")])
+    calls = []
+
+    def housekeeping(step):
+        calls.append(step)
+        if step == failure:
+            raise RuntimeError("injected housekeeping failure")
+
+    monkeypatch.setattr(
+        cpu_planner, "_reset_pose_cost_metric", lambda: housekeeping("pose cost metric")
+    )
+    monkeypatch.setattr(
+        cpu_planner._motion_gen, "reset_seed", lambda: housekeeping("reseed")
+    )
+
+    assert cpu_planner.reset() is None
+    assert world_sent[-1] == set(boot)
+    assert {box["name"] for box in cpu_planner.world_boxes} == set(boot)
+    assert calls == ["pose cost metric", "reseed"]
+    assert any(
+        record.levelname == "ERROR"
+        and "Boot world installed" in record.message
+        and failure in record.message
+        for record in caplog.records
+    )
+    assert cpu_planner.blend_legs([], []).status == "BAD_LEG"
+    with pytest.raises(ValueError, match="not an added box.*door"):
+        cpu_planner.update_scene(remove=["door"])
 
 
 # ---- update_scene: the shared pool of added boxes (#53)
@@ -355,6 +392,9 @@ def test_backend_write_failure_restores_world_or_blocks_planning(
     assert cpu_planner.world_boxes == before
     if rollback_fails:
         assert held == {"obj_table", "new_door"}
+        with pytest.raises(RuntimeError, match="collision world unavailable"):
+            cpu_planner.update_scene()
+        assert held == {"obj_table", "new_door"}
         q = cpu_planner.retract_pose
         for result in (
             cpu_planner.plan_to_joints(q, q),
@@ -368,6 +408,7 @@ def test_backend_write_failure_restores_world_or_blocks_planning(
         )
         cpu_planner._motion_gen.update_world = original_write
         cpu_planner.reset()
+        assert cpu_planner.update_scene() is None
         assert cpu_planner.blend_legs([], []).status == "BAD_LEG"
     else:
         assert held == {"obj_table", "door"}

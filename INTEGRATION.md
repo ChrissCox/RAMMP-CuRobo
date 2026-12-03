@@ -134,9 +134,9 @@ ros2 service call /rammp_curobo/add_obstacles rammp_arm_interfaces/srv/AddObstac
   `/reset`, or a planner restart clears the entire pool.
 - **A name already in the world is refused.** Choose names that distinguish
   your boxes from other callers' boxes, for example `perception/mug`.
-- **A call is refused whole** (the world before it stays): a wrong frame, a
+- **Validation refuses the call before a cache write.** A wrong frame, a
   repeated name, a non-unit orientation, a dim not > 0, or more boxes than the
-  cache's free slots (the reply's summary says how many are in use).
+  cache's free slots cause a refusal.
 - **Send the object's own size.** Each side is padded by the planner's
   `world_padding` (2 cm by default), as every scene box is; a margin of your
   own doubles it.
@@ -171,6 +171,14 @@ name collisions with the scene or layers, unknown names in a move
 or removal, and cache overflow refuse the request before the world changes.
 On success, `world_boxes` and `world_capacity` report the total number of
 installed boxes and the cache limit.
+
+If a backend write raises, the planner tries to restore the last committed
+world. If restoration also fails, planning is unavailable and an empty
+`update_scene` edit is refused. Python's `scene`, `world_boxes`, and
+`world_summary()` still describe the last committed snapshot. A successful
+world install or rollback restores planning. After `/reset` installs the
+boot world and clears the pool, any pose cost cleanup or reseed error is
+logged separately.
 
 A plan reflects the world at the time it was solved. Wait for a successful
 `update_scene` reply before sending a dependent plan goal. The orchestrator

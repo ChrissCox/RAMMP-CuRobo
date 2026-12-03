@@ -1,6 +1,6 @@
 # The shared RAMMP interfaces this repo builds against, pinned (REVIEW_RULES
-# M2: a tag or a commit, never a branch). rammp_curobo_ros serves
-# rammp_arm_interfaces/srv/AddObstacles. Import with
+# M2: a tag or a commit, never a branch). AddObstacles and UpdateScene share
+# rammp_arm_interfaces/msg/CollisionBox. Import with
 #   mkdir -p deps && vcs import deps < rammp.repos
 # (CI, the image and `make colcon` all do).
 repositories:

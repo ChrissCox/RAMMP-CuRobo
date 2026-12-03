@@ -962,8 +962,8 @@ class CuRoboPlanner:
 
         obstacles: dicts in the scene YAML's obstacle schema ({'name',
         'position', 'dims', optional 'rpy_deg'}), in the planning frame.
-        Refused whole, as update_world refuses, so the world installed
-        before stays: a name already in the world among the reasons.
+        Validation failures, including a name already in the world,
+        leave the collision cache untouched.
         Composed without `ignore`: a layer the last update_world left out
         is back. A dim of 0 is refused here, though a scene file may hold
         one: padded, it would be a 4 cm box, where a box without a size is
@@ -989,6 +989,8 @@ class CuRoboPlanner:
             added = boxes
         else:
             if not names:
+                if not self._world_ready:
+                    raise RuntimeError(_WORLD_UNAVAILABLE)
                 return
             added_by_name = {box.name: box for box in self._added}
             unknown = sorted(set(names) - added_by_name.keys())
@@ -1048,8 +1050,8 @@ class CuRoboPlanner:
         """Back to the world loaded at boot: its scene layers and the
         config's layers as loaded then (no file is re-read, so an edit since
         boot does not leak in, and a layer an `ignore=` push left out is
-        back). Clears all added boxes, drops any pose cost metric a plan left,
-        and reseeds cuRobo's random generators. The world is exact; plans
+        back) and clears all added boxes. After the world commits, clearing
+        the pose cost metric and reseeding cuRobo are best-effort. Plans
         are only repeatable in practice: after a reset a request usually plans the
         same trajectory again, but cuRobo v0.7.8's finetune solvers keep the
         last plan's dt (no public call restores it) and its GPU solve is not
@@ -1062,12 +1064,19 @@ class CuRoboPlanner:
         cuboids, sources = self._compose(self._boot_scene, allow_empty=True)
         self._install(self._boot_scene, cuboids, sources)
         log.info("Collision world: %s", self.world_summary())
-        self._reset_pose_cost_metric()
-        self._motion_gen.reset(reset_seed=True)
+        try:
+            self._reset_pose_cost_metric()
+        except Exception:
+            log.exception("Boot world installed, but pose cost metric cleanup failed")
+        try:
+            self._motion_gen.reset_seed()
+        except Exception:
+            log.exception("Boot world installed, but reseeding cuRobo failed")
 
     # ----------------------------------------------------------------- queries
     @property
     def scene(self):
+        """Scene and added boxes from the last committed snapshot."""
         return self._scene_with_added(self._added)
 
     @property
@@ -1078,11 +1087,13 @@ class CuRoboPlanner:
 
     @property
     def world_boxes(self):
-        """The installed collision world, box by box: [{'name', 'layer',
+        """The last committed collision world, box by box: [{'name', 'layer',
         'dims', 'pose'}]. 'name' is the box's key in the world ('table',
         'obj_mug', 'person/lap'), 'layer' is 'scene' or the layer the box
         comes from, 'dims' are padded, and 'pose' is [x, y, z, qw, qx, qy,
-        qz] in the base frame: the boxes cuRobo was given."""
+        qz] in the base frame. If a backend write and its rollback both
+        fail, the snapshot is retained for diagnostics and collision
+        planning is unavailable until the world is restored."""
         return [
             {
                 "name": key,
@@ -1094,7 +1105,7 @@ class CuRoboPlanner:
         ]
 
     def world_summary(self):
-        """Where the installed world's boxes come from, on one line, e.g.
+        """Sources of the last committed snapshot (see world_boxes), e.g.
         "25 boxes: scene 0 | config layers: platform 16, person 8 | scene
         layers: floor 1"."""
         return summarize(self._world_sources, [layer.name for layer in self._layers])
