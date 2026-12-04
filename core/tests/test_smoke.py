@@ -575,6 +575,38 @@ def test_preferred_picks_the_branch_the_plan_ends_on(planner, monkeypatch):
     )
 
 
+def test_preferred_exact_seeds_every_ik_seed_from_preferred(planner, monkeypatch):
+    calls = _spy_ik(planner, monkeypatch)
+    ik = planner._motion_gen.ik_solver
+    spied, counts = ik.solve_any, []
+
+    def spy(*a):
+        counts.append(a[5])  # num_ik_seeds
+        return spied(*a)
+
+    monkeypatch.setattr(ik, "solve_any", spy)
+    home = list(planner.retract_pose)
+    start = list(home)
+    start[0] += 0.5  # joint 1; index 1 would collide with the bottle
+    pos, quat = planner.fk(home)
+    res = planner.plan_to_pose(pos, quat, start, preferred=home, preferred_exact=True)
+    assert res.success, res.error
+    _, seeds, _ = calls[0]
+    assert seeds.shape == (1, counts[0], 7)
+    want = planner._to_curobo_order(home)
+    assert np.abs(seeds[0] - want).max() < 1e-6
+    assert res.preferred_mismatch_rad < math.radians(1)
+
+
+def test_preferred_exact_without_preferred_is_refused(planner):
+    pos, quat = planner.fk(planner.retract_pose)
+    res = planner.plan_to_pose(
+        pos, quat, list(planner.retract_pose), preferred_exact=True
+    )
+    assert not res.success
+    assert res.status == "BAD_PREFERRED"
+
+
 def test_an_end_on_the_starts_winding_is_not_replanned_for_preferred(
     planner, monkeypatch
 ):

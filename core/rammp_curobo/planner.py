@@ -374,6 +374,7 @@ class CuRoboPlanner:
         constraint=None,
         via=None,
         preferred=None,
+        preferred_exact=False,
     ):
         """Plan a collision-free trajectory to an end-effector pose.
 
@@ -406,8 +407,14 @@ class CuRoboPlanner:
             span 2*pi or more takes the 2*pi winding nearest the start;
             every joint is then clamped into the planning limits. The
             result's preferred_mismatch_rad says how close the end came to
-            the values given (continuous joints modulo 2*pi).
+            the values given (continuous joints modulo 2*pi). Even for a
+            configuration that solves the goal pose exactly, trajopt can end
+            on another solution of it.
             None = the start, cuRobo's own.
+        preferred_exact: for a `preferred` known to solve the goal pose:
+            EVERY goal-IK seed is `preferred`, not just the first, so all
+            of IK's solutions (trajopt's goal candidates) converge to it.
+            Requires `preferred` (else BAD_PREFERRED).
         """
         if not self._world_ready:
             return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
@@ -416,6 +423,10 @@ class CuRoboPlanner:
             self._pose_cost_kwargs(constraint, via)
         except ValueError as exc:
             return PlanResult.failure("BAD_CONSTRAINT", str(exc))
+        if preferred_exact and preferred is None:
+            return PlanResult.failure(
+                "BAD_PREFERRED", "preferred_exact needs preferred"
+            )
         if preferred is not None:
             preferred = [float(v) for v in preferred]
             if len(preferred) != len(self.joint_names):
@@ -479,7 +490,7 @@ class CuRoboPlanner:
                 # the generators AND the graph planner's roadmap, which
                 # otherwise carries over from earlier plans
                 self._motion_gen.reset(reset_seed=True)
-            with self._ik_toward(preferred):
+            with self._ik_toward(preferred, preferred_exact):
                 result = self._motion_gen.plan_single(
                     start_state, goal, self._plan_config(constraint, via)
                 )
@@ -580,10 +591,11 @@ class CuRoboPlanner:
         return float(np.abs(d).max())
 
     @contextlib.contextmanager
-    def _ik_toward(self, preferred):
+    def _ik_toward(self, preferred, exact=False):
         """For the block, plan_single's goal IK takes `preferred`
         (controller order, from _preferred_near) as its null-space target
-        and seeds from [preferred, start]. None changes nothing.
+        and seeds from [preferred, start]. None changes nothing. `exact`
+        seeds every one of the num_ik_seeds IK seeds from preferred instead.
 
         cuRobo v0.7.8 has no argument for it: the private
         MotionGen._solve_ik_from_solve_state hard-codes the start as
@@ -610,7 +622,10 @@ class CuRoboPlanner:
             partial_ik_opt,
             link_poses=None,
         ):
-            seeds = cat([target, start_state.position.view(1, dof)])
+            if exact:
+                seeds = target.repeat(solve_state.num_ik_seeds, 1)
+            else:
+                seeds = cat([target, start_state.position.view(1, dof)])
             return mg.ik_solver.solve_any(
                 solve_state.solve_type,
                 goal_pose,
