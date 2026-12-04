@@ -556,10 +556,25 @@ class RammpCuroboNode(Node):
             )
             goal_handle.abort()
             return result
+        # PlanToJoints has no HOLD_FIXED, so the pose _HOLD_MODES do not apply
+        hold = int(goal_handle.request.hold)
+        if hold not in (PlanToJoints.Goal.HOLD_NONE, PlanToJoints.Goal.HOLD_LEVEL):
+            result.success = False
+            result.message = self._tag(
+                "invalid constraint: unknown hold mode %d for a joint goal" % hold
+            )
+            goal_handle.abort()
+            return result
+        if hold == PlanToJoints.Goal.HOLD_NONE:
+            plan = lambda q: self.planner.plan_to_joints(target, start=q)  # noqa: E731
+        else:
+            plan = lambda q: self.planner.plan_to_joints(  # noqa: E731
+                target, start=q, hold=hold
+            )
         res = self._plan(
-            lambda q: self.planner.plan_to_joints(target, start=q),
+            plan,
             goal_handle.request.start_joints,
-            log=("joints", {"joints": target}),
+            log=("joints", {"joints": target, "hold": hold}),
         )
         out = self._finish_plan(goal_handle, result, res)
         # _plan returns None (busy) or a string (bad start) as sentinels —
@@ -670,6 +685,8 @@ class RammpCuroboNode(Node):
                 result.message += ", ending %.1f deg from preferred_joints" % (
                     math.degrees(res.preferred_mismatch_rad)
                 )
+            if getattr(res, "note", None):
+                result.message += ", " + res.note
             if res.error:
                 result.message += " — warning: " + res.error
             result.message = self._tag(result.message)

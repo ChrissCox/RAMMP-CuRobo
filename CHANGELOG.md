@@ -71,9 +71,18 @@ that heading to the new version and bumps the five places the number lives.
   measured to the configuration the planner chose. No `HOLD_FIXED`: any other
   value fails the goal ("invalid constraint"). Appended at the end of the
   goal, default 0: MINOR (CONTRIBUTING's carve-out).
+  In the library, `plan_to_joints(..., hold=HOLD_LEVEL)`, with params
+  `held_preset_ik_answers` (128) and `max_preset_shape_deg` (20.0) and
+  statuses `IK_FAIL` and `PRESET_SHAPE`; the node forwards the field and
+  appends the planner's note (distance from the preset) to the result message.
+- **`plan_to_pose(..., preferred_exact=True)`** (library): every goal-IK seed
+  is `preferred` (one known to solve the pose), so all IK solutions converge
+  to it; needs `preferred`, else `BAD_PREFERRED`.
 
 ### Fixed
 
+- **An exact `preferred` plan no longer leaves cuRobo's LBFGS `best_q` stale**,
+  which the next plan could pick up.
 - **The docs no longer call `retract_config` the IK seed.** cuRobo seeds a
   plan's goal IK from the start; `retract_config` is where warm-up starts.
   The start-up warning about it now says so.
