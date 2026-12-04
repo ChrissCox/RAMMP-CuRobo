@@ -11,6 +11,21 @@ float64[] target_joints
 # keeps this planner decoupled from the robot. An empty or wrong-length
 # vector is rejected — there is no "look at /joint_states" fallback.
 float64[] start_joints
+# --- appended 2026-12-04. An older client sends no `hold`, and an absent
+# trailing field deserialises to 0: exactly today's behaviour. Appended at the
+# end: a MINOR bump under the same CONTRIBUTING.md carve-out as PlanToPose's.
+#
+# `hold`: carry a held container to target_joints' arm SHAPE without tipping it.
+# Same names and values as PlanToPose's; there is no HOLD_FIXED here, since
+# reaching a preset's shape swings the heading.
+# HOLD_LEVEL = the target's tool position and arm shape (joints 1-4), the
+# START's tool tilt (preserved, not levelled), the target's approach heading,
+# and the wrist free to roll. So the final joints are NOT target_joints, and
+# goal_mismatch_rad is then measured to the configuration the planner chose.
+# Any other value, 2 included, fails the goal ("invalid constraint").
+uint8 HOLD_NONE=0     # exact target_joints (native joint-space plan, or FK fallback)
+uint8 HOLD_LEVEL=1    # keep the start's tilt; end at the target's shape, wrist free
+uint8 hold 0
 ---
 bool success
 string message

@@ -63,6 +63,14 @@ that heading to the new version and bumps the five places the number lives.
 - **`bench/`**: `sweep_bench.py` measures how far and how repeatably plans swing
   the arm on the chair, and replays a `plan_log`; `Dockerfile.x86` builds
   cuRobo v0.7.8 for an Ampere desktop GPU. Not in the image.
+- **`PlanToJoints.hold`: carry a held container to a preset's arm shape**
+  (`HOLD_NONE=0`, `HOLD_LEVEL=1`, values as `PlanToPose`'s). `HOLD_LEVEL`
+  ends at the target's tool position and arm shape (joints 1-4) with the
+  start's tool tilt and the target's approach heading, the wrist free to
+  roll, so the final joints are not `target_joints` and `goal_mismatch_rad` is
+  measured to the configuration the planner chose. No `HOLD_FIXED`: any other
+  value fails the goal ("invalid constraint"). Appended at the end of the
+  goal, default 0: MINOR (CONTRIBUTING's carve-out).
 
 ### Fixed
 
