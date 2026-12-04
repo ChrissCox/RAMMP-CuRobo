@@ -59,6 +59,16 @@ PLANNER_DEFAULTS = {
         # the rest of a plan once an attempt fails trajopt. Ignored when
         # enable_graph is on (then it is used from the first attempt).
         "graph_fallback": False,
+        # plan_to_joints HOLD_LEVEL (GoToPreset with a held object): how many
+        # IK answers to choose the goal configuration from, at most
+        # num_ik_seeds (cuRobo returns no more answers than it has seeds).
+        "held_preset_ik_answers": 128,
+        # ... and how far that configuration's joints 1-4 (the arm, not the
+        # wrist; a Gen3-family assumption) may be from the preset's before
+        # the move is refused (PRESET_SHAPE). Tune on the arm: raise it if a
+        # held move you would accept is refused, lower it if one ends
+        # visibly out of the preset's shape.
+        "max_preset_shape_deg": 20.0,
         "warmup": True,
     },
     "tool": {

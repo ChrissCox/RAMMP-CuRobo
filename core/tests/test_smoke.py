@@ -668,6 +668,72 @@ def test_the_ik_override_goes_even_when_curobo_raises(planner, monkeypatch):
     assert "_solve_ik_from_solve_state" not in vars(planner._motion_gen)
 
 
+# ------------------------------------------- held preset (GoToPreset HOLD_LEVEL)
+def _held_start(planner, offsets_deg):
+    return list(np.add(planner.retract_pose, np.radians(offsets_deg)))
+
+
+# retract with joints 1 and 3 turned: another heading and tilt than the preset's
+_HELD_START = [30, 0, -40, 0, 0, 0, 0]
+
+
+def _arm_deg(planner, q, ref):
+    from rammp_curobo.held_preset import arm_distance_deg
+
+    lo, hi = planner.joint_limits()["position"]
+    return arm_distance_deg(q, ref, hi - lo >= 2 * math.pi)
+
+
+def test_held_preset_keeps_the_tilt_and_the_shape(planner):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    preset = list(planner.retract_pose)
+    start = _held_start(planner, _HELD_START)
+    _, squat = planner.fk(start)
+    res = planner.plan_to_joints(preset, start, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    assert _arm_deg(planner, res.final_joints, preset) < 5.0
+    worst = max(_tilt(planner.fk(q)[1], squat) for q in res.joint_traj.positions)
+    assert worst < planner.constraint_tolerance_rad, "tilt %.2f deg" % math.degrees(
+        worst
+    )
+    assert res.goal_mismatch_rad < math.radians(1)
+    assert res.preferred_mismatch_rad is None
+    assert "deg" in res.note
+
+
+def test_held_preset_from_a_tilted_start_keeps_that_tilt(planner):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    preset = list(planner.retract_pose)
+    base = _held_start(planner, _HELD_START)
+    # joint 6 tips the tool ~20 deg. +20 is refused, rightly: the preset's
+    # tool position is then reachable only 20.3 deg from its arm shape
+    start = _held_start(planner, np.add(_HELD_START, [0, 0, 0, 0, 0, -20, 0]))
+    _, bquat = planner.fk(base)
+    _, squat = planner.fk(start)
+    assert _tilt(squat, bquat) > math.radians(15)
+    res = planner.plan_to_joints(preset, start, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    _, equat = planner.fk(res.final_joints)
+    assert _tilt(equat, squat) < math.radians(2)  # kept, not levelled
+    assert _tilt(equat, bquat) > math.radians(15)
+
+
+def test_held_preset_twice_in_a_row(planner):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    preset = list(planner.retract_pose)
+    first = planner.plan_to_joints(
+        preset, _held_start(planner, _HELD_START), hold=HOLD_LEVEL
+    )
+    assert first.success, first.error
+    again = planner.plan_to_joints(preset, first.final_joints, hold=HOLD_LEVEL)
+    assert again.success, again.error
+    moved = np.abs(again.joint_traj.positions - first.final_joints).max()
+    assert moved < math.radians(2), "moved %.2f deg" % math.degrees(moved)
+
+
 # ------------------------------------------------------------ obstacle layers
 
 

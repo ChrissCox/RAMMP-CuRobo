@@ -83,6 +83,16 @@ planner:
                                      # the rest of a plan once an attempt fails
                                      # trajopt; on the Jetson it needs the image's
                                      # cuSOLVER 11.7 (verified on an Orin)
+  held_preset_ik_answers: 128        # plan_to_joints HOLD_LEVEL (GoToPreset with a
+                                     # held object): IK answers to choose the goal
+                                     # configuration from (at most num_ik_seeds)
+  max_preset_shape_deg: 20.0         # ... refused (PRESET_SHAPE) when that
+                                     # configuration's joints 1-4 (the arm; a
+                                     # Gen3-family assumption) are farther than
+                                     # this from the preset's. Tune on the arm:
+                                     # raise it if a held move you would accept is
+                                     # refused, lower it if one ends visibly out of
+                                     # the preset's shape
   warmup: true                       # first-run kernel compile at init, not mid-task
 
 tool:
