@@ -643,6 +643,14 @@ class CuRoboPlanner:
             yield
         finally:
             del mg._solve_ik_from_solve_state
+            if exact:
+                # Seeds that all start at an optimum leave their solution in
+                # the IK LBFGS optimizer's best_q (only best_cost is reset
+                # per solve) and later plain plans return it as their IK
+                # solution. Zero it so an exact plan leaves no trace.
+                for opt in mg.ik_solver.solver.optimizers:
+                    if hasattr(opt, "best_q"):
+                        opt.best_q.zero_()
 
     def _reset_pose_cost_metric(self):
         from curobo.rollout.cost.pose_cost import PoseCostMetric

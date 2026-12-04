@@ -556,25 +556,6 @@ def test_preferred_leads_the_goal_ik_and_the_start_stays_a_seed(planner, monkeyp
     assert seeds.shape == (1, 1, 7)
 
 
-def test_preferred_picks_the_branch_the_plan_ends_on(planner, monkeypatch):
-    # one plan per request, so the baseline's branch is not luck
-    monkeypatch.setattr(planner, "reseed_each_plan", True)
-    home = list(planner.retract_pose)
-    start = list(np.add(home, np.radians([-60, 0, -90, 0, 0, 0, 0])))
-    pos, quat = planner.fk(home)
-    base = planner.plan_to_pose(pos, quat, start)
-    assert base.success, base.error
-    assert base.preferred_mismatch_rad is None
-    # left to itself, IK ends near the start, on another branch than home's
-    assert planner._wound_distance(base.final_joints, home) > math.radians(30)
-    res = planner.plan_to_pose(pos, quat, start, preferred=home)
-    assert res.success, res.error
-    assert res.preferred_mismatch_rad < math.radians(3)
-    assert res.preferred_mismatch_rad == pytest.approx(
-        planner._wound_distance(res.final_joints, home)
-    )
-
-
 def test_preferred_exact_seeds_every_ik_seed_from_preferred(planner, monkeypatch):
     calls = _spy_ik(planner, monkeypatch)
     ik = planner._motion_gen.ik_solver
@@ -605,6 +586,40 @@ def test_preferred_exact_without_preferred_is_refused(planner):
     )
     assert not res.success
     assert res.status == "BAD_PREFERRED"
+
+
+def test_preferred_exact_leaves_later_plain_plans_unchanged(planner, monkeypatch):
+    # all-pinned seeds used to leave their solution in the IK optimizer's
+    # best_q, which later plain plans then returned as their IK solution
+    monkeypatch.setattr(planner, "reseed_each_plan", True)
+    home = list(planner.retract_pose)
+    start = list(np.add(home, np.radians([-60, 0, -90, 0, 0, 0, 0])))
+    pos, quat = planner.fk(home)
+    before = planner.plan_to_pose(pos, quat, start)
+    assert planner.plan_to_pose(
+        pos, quat, start, preferred=home, preferred_exact=True
+    ).success
+    after = planner.plan_to_pose(pos, quat, start)
+    assert planner._wound_distance(after.final_joints, before.final_joints) < 1e-3
+
+
+def test_preferred_picks_the_branch_the_plan_ends_on(planner, monkeypatch):
+    # one plan per request, so the baseline's branch is not luck
+    monkeypatch.setattr(planner, "reseed_each_plan", True)
+    home = list(planner.retract_pose)
+    start = list(np.add(home, np.radians([-60, 0, -90, 0, 0, 0, 0])))
+    pos, quat = planner.fk(home)
+    base = planner.plan_to_pose(pos, quat, start)
+    assert base.success, base.error
+    assert base.preferred_mismatch_rad is None
+    # left to itself, IK ends near the start, on another branch than home's
+    assert planner._wound_distance(base.final_joints, home) > math.radians(30)
+    res = planner.plan_to_pose(pos, quat, start, preferred=home)
+    assert res.success, res.error
+    assert res.preferred_mismatch_rad < math.radians(3)
+    assert res.preferred_mismatch_rad == pytest.approx(
+        planner._wound_distance(res.final_joints, home)
+    )
 
 
 def test_an_end_on_the_starts_winding_is_not_replanned_for_preferred(
