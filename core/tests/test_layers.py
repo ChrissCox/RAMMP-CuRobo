@@ -2907,6 +2907,28 @@ def test_the_ik_seed_count_reaches_motion_gen_at_construction(
             )
 
 
+def test_held_preset_parameters_are_validated(urdf_level, tmp_path, monkeypatch):
+    _curobo_stand_in(monkeypatch)
+    for key, bad in (
+        ("held_preset_ik_answers", ("0", "-1", "true", "4.5", "'4'")),
+        ("max_preset_shape_deg", ("-1", "nan", "inf", "true", "'20'")),
+    ):
+        for b in bad:
+            with pytest.raises(ValueError, match=key + " must be"):
+                CuRoboPlanner.from_config(
+                    _chair(tmp_path / (key + b), "planner: {%s: %s}\n" % (key, b)),
+                    urdf_path=urdf_level,
+                )
+    ok = CuRoboPlanner.from_config(
+        _chair(
+            tmp_path / "ok",
+            "planner: {held_preset_ik_answers: 8, max_preset_shape_deg: 0}\n",
+        ),
+        urdf_path=urdf_level,
+    )
+    assert (ok.held_preset_ik_answers, ok.max_preset_shape_deg) == (8, 0.0)
+
+
 def test_graph_fallback_warms_the_graph_and_engages_it_after_a_failed_attempt(
     urdf_level, tmp_path, monkeypatch
 ):

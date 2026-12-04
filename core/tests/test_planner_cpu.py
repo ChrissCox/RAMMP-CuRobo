@@ -1076,10 +1076,11 @@ def held(cpu_planner, monkeypatch):
             else [0.7071068, 0.0, 0.7071068, 0.0],
         ),
     )
-    rec = types.SimpleNamespace(answers=[], ik=[], plans=[])
+    rec = types.SimpleNamespace(answers=[], ik=[], plans=[], events=[])
 
     def solve_single(goal, **kw):
         rec.ik.append(kw)
+        rec.events.append("ik")
         k = kw["return_seeds"]
         sols = np.zeros((k, 7))
         ok = np.zeros(k, dtype=bool)
@@ -1088,7 +1089,8 @@ def held(cpu_planner, monkeypatch):
         return types.SimpleNamespace(solution=_T(sols[None]), success=_T(ok[None]))
 
     p._motion_gen = types.SimpleNamespace(
-        ik_solver=types.SimpleNamespace(solve_single=solve_single)
+        ik_solver=types.SimpleNamespace(solve_single=solve_single),
+        reset=lambda reset_seed: rec.events.append(("reset", reset_seed)),
     )
 
     def plan_to_pose(*a, **kw):
@@ -1165,6 +1167,19 @@ def test_shape_guard_refuses_past_the_limit(held):
     assert not res.success and res.status == "PRESET_SHAPE"
     assert "25" in res.error and "20" in res.error
     assert not held.plans
+
+
+@pytest.mark.parametrize(
+    "reseed, events", [(True, [("reset", True), "ik"]), (False, ["ik"])]
+)
+def test_held_ik_is_reseeded_like_every_plan(held, reseed, events):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    p.reseed_each_plan = reseed
+    p.plan_to_joints(p.retract_pose, p.retract_pose, hold=HOLD_LEVEL)
+    # the reset comes before the IK call, so its answers do not depend on the last plan
+    assert held.events == events
 
 
 @pytest.mark.parametrize("seeds, k", [(None, 32), (512, 128), (16, 16)])

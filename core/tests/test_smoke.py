@@ -708,7 +708,7 @@ def test_held_preset_from_a_tilted_start_keeps_that_tilt(planner):
     preset = list(planner.retract_pose)
     base = _held_start(planner, _HELD_START)
     # joint 6 tips the tool ~20 deg. +20 is refused, rightly: the preset's
-    # tool position is then reachable only 20.3 deg from its arm shape
+    # tool position is then at best 20.3 deg from its arm shape
     start = _held_start(planner, np.add(_HELD_START, [0, 0, 0, 0, 0, -20, 0]))
     _, bquat = planner.fk(base)
     _, squat = planner.fk(start)

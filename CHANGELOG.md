@@ -77,12 +77,11 @@ that heading to the new version and bumps the five places the number lives.
   appends the planner's note (distance from the preset) to the result message.
 - **`plan_to_pose(..., preferred_exact=True)`** (library): every goal-IK seed
   is `preferred` (one known to solve the pose), so all IK solutions converge
-  to it; needs `preferred`, else `BAD_PREFERRED`.
+  to it; needs `preferred`, else `BAD_PREFERRED`. An exact plan also clears
+  cuRobo 0.7.8's stale LBFGS `best_q`, so later plans are unaffected.
 
 ### Fixed
 
-- **An exact `preferred` plan no longer leaves cuRobo's LBFGS `best_q` stale**,
-  which the next plan could pick up.
 - **The docs no longer call `retract_config` the IK seed.** cuRobo seeds a
   plan's goal IK from the start; `retract_config` is where warm-up starts.
   The start-up warning about it now says so.

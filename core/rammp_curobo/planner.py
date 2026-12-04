@@ -121,12 +121,29 @@ class CuRoboPlanner:
         self.reseed_each_plan = bool(p.get("reseed_each_plan", False))
         self.graph_fallback = bool(p.get("graph_fallback", False))
         held = PLANNER_DEFAULTS["planner"]
-        self.held_preset_ik_answers = int(
-            p.get("held_preset_ik_answers", held["held_preset_ik_answers"])
+        self.held_preset_ik_answers = p.get(
+            "held_preset_ik_answers", held["held_preset_ik_answers"]
         )
-        self.max_preset_shape_deg = float(
-            p.get("max_preset_shape_deg", held["max_preset_shape_deg"])
-        )
+        if (
+            isinstance(self.held_preset_ik_answers, bool)
+            or not isinstance(self.held_preset_ik_answers, int)
+            or self.held_preset_ik_answers < 1
+        ):
+            raise ValueError(
+                "held_preset_ik_answers must be a positive integer, got %r"
+                % (self.held_preset_ik_answers,)
+            )
+        shape = p.get("max_preset_shape_deg", held["max_preset_shape_deg"])
+        if (
+            isinstance(shape, bool)
+            or not isinstance(shape, (int, float))
+            or not math.isfinite(shape)
+            or shape < 0
+        ):
+            raise ValueError(
+                "max_preset_shape_deg must be a finite number >= 0, got %r" % (shape,)
+            )
+        self.max_preset_shape_deg = float(shape)
         self.joint_limit_margin_rad = float(p["joint_limit_margin_rad"])
         if not self.joint_limit_margin_rad >= 0.0:
             raise ValueError(
@@ -851,6 +868,8 @@ class CuRoboPlanner:
         # seed. cuRobo returns at most one answer per seed.
         seed = self._to_curobo_order(preset)
         try:
+            if self.reseed_each_plan:
+                self._motion_gen.reset(reset_seed=True)
             ik = self._motion_gen.ik_solver.solve_single(
                 Pose(
                     position=self._tensor([pos]),
@@ -873,15 +892,16 @@ class CuRoboPlanner:
         if not len(sols):
             return PlanResult.failure(
                 "IK_FAIL",
-                "the preset's tool position is not reachable at the start's tilt",
+                "no collision-free IK answer for the preset's tool position at the "
+                "start's tilt",
                 timing=time.monotonic() - t0,
             )
         goal, arm_deg = held_preset.choose_goal_config(sols, preset, continuous)
         if arm_deg > self.max_preset_shape_deg:
             return PlanResult.failure(
                 "PRESET_SHAPE",
-                "at the start's tilt the preset's tool position is reachable "
-                "only %.1f deg from the preset's arm shape (joints 1-4; "
+                "at the start's tilt the preset's tool position is at best "
+                "%.1f deg from the preset's arm shape (joints 1-4; "
                 "max_preset_shape_deg %.1f)" % (arm_deg, self.max_preset_shape_deg),
                 timing=time.monotonic() - t0,
             )
