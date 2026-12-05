@@ -12,6 +12,21 @@ that heading to the new version and bumps the five places the number lives.
 
 ## [Unreleased]
 
+## [2.1.0] — 2026-12-05
+
+A minor release. A pose goal can be steered onto the arm's preferred IK
+branch with `PlanToPose.preferred_joints` (#81, #83), and a held container can
+be carried to a preset's arm shape without tipping it with `PlanToJoints.hold`
+(`HOLD_LEVEL`, #84). A capability engine in another container can add, move,
+remove and replace collision boxes over ROS (`/rammp_curobo/add_obstacles`,
+`/rammp_curobo/update_scene`; #53, #71, #80), and plans can be made repeatable
+(#74). `PlanToPose` and `PlanToJoints` each gain one field appended at the end
+of the goal, defaulting to today's behaviour, so `kinova_arm_ros2` needs no
+adoption commit; it uses the new fields in kinova-gen3-ros2#93 and #94. The
+shared types come from rammp-interfaces-ros2 v2.3.0 (`rammp.repos`, #86); a
+caller of the new services needs them too, from that release or a rammp-base
+built on it (2.4.0-jp6).
+
 ### Added
 
 - **`PlanToPose.preferred_joints`: choose the IK branch a pose goal ends on**
@@ -30,7 +45,7 @@ that heading to the new version and bumps the five places the number lives.
   It overrides cuRobo's PRIVATE `MotionGen._solve_ik_from_solve_state` for
   that plan; a GPU test pins upstream's method.
 - **`/rammp_curobo/add_obstacles`: boxes into the collision world over ROS, no
-  file** (#53). `rammp_arm_interfaces/srv/AddObstacles` carries
+  file** (#53, #71). `rammp_arm_interfaces/srv/AddObstacles` carries
   `CollisionBox[]` (name, pose, dims) in `frame_id` `arm_mount`; the boxes join
   the current world. `update_scene` can remove them, and `/reset` and
   `set_world` clear them. A repeated name, another frame, a non-unit orientation or
@@ -707,4 +722,5 @@ claim about all of it:
 [2.0.0]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v1.1.0...v2.0.0
 [2.0.1]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.0...v2.0.1
 [2.0.2]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.1...v2.0.2
-[unreleased]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.2...HEAD
+[2.1.0]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.2...v2.1.0
+[unreleased]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.1.0...HEAD
