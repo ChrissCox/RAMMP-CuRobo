@@ -896,7 +896,9 @@ class CuRoboPlanner:
                 "start's tilt",
                 timing=time.monotonic() - t0,
             )
-        goal, arm_deg = held_preset.choose_goal_config(sols, preset, continuous)
+        goal, arm_deg = held_preset.choose_goal_config(
+            sols, preset, continuous, max_deg=self.max_preset_shape_deg
+        )
         if arm_deg > self.max_preset_shape_deg:
             return PlanResult.failure(
                 "PRESET_SHAPE",
@@ -924,8 +926,18 @@ class CuRoboPlanner:
             None,
         )
         end = np.asarray(res.final_joints, dtype=float)
+        end_arm_deg = held_preset.arm_distance_deg(end, preset, continuous)
+        if end_arm_deg > self.max_preset_shape_deg:
+            # the guard above checked the IK goal; this is where the plan ends
+            return PlanResult.failure(
+                "PRESET_SHAPE",
+                "the held plan ends %.1f deg from the preset's arm shape "
+                "(joints 1-4; max_preset_shape_deg %.1f)"
+                % (end_arm_deg, self.max_preset_shape_deg),
+                timing=res.timing,
+            )
         res.note = "arm (joints 1-4) %.1f deg and wrist %.1f deg from the preset" % (
-            held_preset.arm_distance_deg(end, preset, continuous),
+            end_arm_deg,
             held_preset.arm_distance_deg(
                 end[4:], preset[4:], continuous[4:], arm_joints=dof - 4
             ),

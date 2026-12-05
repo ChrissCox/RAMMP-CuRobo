@@ -8,6 +8,7 @@ world never reaches cuRobo on update. The GPU tests (test_smoke.py,
 test_model_parity.py) still prove cuRobo's side; these prove ours.
 """
 
+import contextlib
 import math
 import sys
 import types
@@ -1218,3 +1219,62 @@ def test_held_preset_plans_held_to_the_answer_nearest_the_preset(held):
     assert res.goal_mismatch_rad == pytest.approx(0.0)
     assert res.preferred_mismatch_rad is None and res.error is None
     assert "3.0 deg" in res.note and "90.0 deg" in res.note
+
+
+def test_shape_guard_checks_where_the_plan_ends(held, monkeypatch):
+    from rammp_curobo.constraints import HOLD_LEVEL
+    from rammp_curobo.types import PlanResult
+
+    p = held.planner
+    preset = list(p.retract_pose)
+    answer, end = list(preset), list(preset)
+    answer[1] += math.radians(19.9)  # passes the goal guard
+    end[1] += math.radians(20.2)  # but the plan ends past the limit
+    held.answers = [answer]
+    traj = types.SimpleNamespace(positions=np.stack([preset, end]))
+    monkeypatch.setattr(
+        p,
+        "plan_to_pose",
+        lambda *a, **kw: PlanResult(
+            success=True,
+            joint_traj=traj,
+            timing=0.1,
+            error=None,
+            final_joints=np.asarray(end),
+            preferred_mismatch_rad=0.0,
+        ),
+    )
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert not res.success and res.status == "PRESET_SHAPE"
+    assert "ends 20.2 deg" in res.error
+
+
+@pytest.mark.parametrize("exact, zeroed", [(True, True), (False, False)])
+@pytest.mark.parametrize("raises", [False, True])
+def test_an_exact_ik_override_clears_lbfgs_best_q(
+    cpu_planner, monkeypatch, exact, zeroed, raises
+):
+    # cuRobo 0.7.8 keeps best_q across solves; an exact plan must leave none
+    # of its all-seeds-equal answer behind, even when planning raises
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    monkeypatch.setattr(p, "_tensor", lambda data: np.asarray(data, dtype=float))
+    p._torch = types.SimpleNamespace(cat=np.concatenate)
+    best_q = types.SimpleNamespace(zeroed=False)
+    best_q.zero_ = lambda: setattr(best_q, "zeroed", True)
+    mg = types.SimpleNamespace(
+        _dof=7,
+        ik_solver=types.SimpleNamespace(
+            solver=types.SimpleNamespace(
+                optimizers=[types.SimpleNamespace(best_q=best_q), object()]
+            )
+        ),
+    )
+    p._motion_gen = mg
+    with contextlib.suppress(RuntimeError):
+        with p._ik_toward(p.retract_pose, exact=exact):
+            assert hasattr(mg, "_solve_ik_from_solve_state")
+            if raises:
+                raise RuntimeError("plan_single raised")
+    assert not hasattr(mg, "_solve_ik_from_solve_state")
+    assert best_q.zeroed is zeroed

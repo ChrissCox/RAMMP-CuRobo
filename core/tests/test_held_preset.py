@@ -117,6 +117,20 @@ def test_wrist_flip_tie_goes_to_nearest_overall():
     assert np.array_equal(q, flip)
 
 
+def test_tie_break_keeps_an_answer_within_the_limit():
+    preset = np.zeros(7)
+    inside = preset.copy()
+    inside[1], inside[4] = math.radians(19.6), math.radians(90.0)
+    outside = preset.copy()
+    outside[1] = math.radians(20.4)  # nearer overall, but past the limit
+    cands = np.stack([inside, outside])
+    q, _ = choose_goal_config(cands, preset, CONT)
+    assert np.array_equal(q, outside)
+    q, d = choose_goal_config(cands, preset, CONT, max_deg=20.0)
+    assert np.array_equal(q, inside)
+    assert d == pytest.approx(19.6)
+
+
 def test_winding_is_ignored():
     preset = np.zeros(7)
     preset[0] = math.radians(29)

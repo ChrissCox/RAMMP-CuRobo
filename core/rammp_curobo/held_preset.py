@@ -54,12 +54,16 @@ def arm_distance_deg(q, ref, continuous, arm_joints=4):
     return float(d[:arm_joints].max())
 
 
-def choose_goal_config(candidates, preset, continuous, arm_joints=4, tie_deg=1.0):
+def choose_goal_config(
+    candidates, preset, continuous, arm_joints=4, tie_deg=1.0, max_deg=None
+):
     """The IK answer nearest the preset's arm shape, and its distance (deg).
 
     Nearest on joints 1-4 (the arm); answers within `tie_deg` of that go to the
     one nearest on all joints. A wrist flip (j5+pi, j6 negated, j7+pi) shares
-    joints 1-4 with the plain answer, so the tie-break picks the real wrist."""
+    joints 1-4 with the plain answer, so the tie-break picks the real wrist.
+    With `max_deg`, the tie-break never trades an answer within it for one
+    past it."""
     candidates = np.asarray(candidates, float)
     if len(candidates) == 0:
         raise ValueError("no candidate configurations")
@@ -67,6 +71,8 @@ def choose_goal_config(candidates, preset, continuous, arm_joints=4, tie_deg=1.0
         [arm_distance_deg(q, preset, continuous, arm_joints) for q in candidates]
     )
     near = np.flatnonzero(arm <= arm.min() + tie_deg)
+    if max_deg is not None and arm.min() <= max_deg:
+        near = near[arm[near] <= max_deg]
     cont = np.asarray(continuous, bool)
     best = min(near, key=lambda i: _wrapped_diff_deg(candidates[i], preset, cont).max())
     return candidates[best], float(arm[best])
