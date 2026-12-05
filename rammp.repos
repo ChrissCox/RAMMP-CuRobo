@@ -7,5 +7,6 @@ repositories:
   rammp-interfaces-ros2:
     type: git
     url: https://github.com/rammp-org/rammp-interfaces-ros2.git
-    # v2.2.0: AddObstacles, CollisionBox (rammp-interfaces-ros2#38)
-    version: v2.2.0
+    # v2.3.0: the fleet's interfaces release; AddObstacles and CollisionBox
+    # arrived in v2.2.0 (rammp-interfaces-ros2#38)
+    version: v2.3.0
