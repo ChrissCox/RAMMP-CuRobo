@@ -22,7 +22,7 @@
 # edit that file and run `make layers`; never hand-edit the layers.
 #
 # Plan from the arm's measured state. The bench retract (retract_config in
-# robot_gen3_2f85.yaml, also cuRobo's IK seed) is a valid state here; a seed
+# robot_gen3_2f85.yaml, where cuRobo warms up) is a valid state here; a seed
 # for the chair is #20.
 #
 # The person, and only the person, can be left out: for one world at a time,

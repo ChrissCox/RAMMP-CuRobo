@@ -14,6 +14,21 @@ that heading to the new version and bumps the five places the number lives.
 
 ### Added
 
+- **`PlanToPose.preferred_joints`: choose the IK branch a pose goal ends on**
+  (#81). A pose goal used to end on whichever joint solution cuRobo's IK
+  found nearest the start (on gen_1_5, a carry back to home's tool pose ended
+  with joint 1 at 70 deg and joint 3 at -123 deg, home's are 27 and 179).
+  cuRobo v0.7.8's `plan_single` seeds the goal IK from the start and uses it
+  as the null-space target; the robot file's `retract_config` never steers
+  it. A non-empty `preferred_joints` (rad, `start_joints`' order) replaces
+  that target and leads the seeds (`[preferred, start]`). Continuous joints
+  take the winding nearest the start, then every joint is clamped into the
+  planning limits. A strong nudge, not a guarantee: the result message says
+  how far the end landed from it. Appended at the end of the goal with an
+  empty default: MINOR (CONTRIBUTING's carve-out). In the library,
+  `plan_to_pose(..., preferred=)` and `PlanResult.preferred_mismatch_rad`.
+  It overrides cuRobo's PRIVATE `MotionGen._solve_ik_from_solve_state` for
+  that plan; a GPU test pins upstream's method.
 - **`/rammp_curobo/add_obstacles`: boxes into the collision world over ROS, no
   file** (#53). `rammp_arm_interfaces/srv/AddObstacles` carries
   `CollisionBox[]` (name, pose, dims) in `frame_id` `arm_mount`; the boxes join
@@ -51,6 +66,9 @@ that heading to the new version and bumps the five places the number lives.
 
 ### Fixed
 
+- **The docs no longer call `retract_config` the IK seed.** cuRobo seeds a
+  plan's goal IK from the start; `retract_config` is where warm-up starts.
+  The start-up warning about it now says so.
 - **YAML merge lists keep obstacle dimensions stable across PyYAML versions.**
   Earlier mappings take precedence over later ones, and explicit keys in the
   obstacle still override merged defaults.

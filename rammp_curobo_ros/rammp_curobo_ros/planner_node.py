@@ -92,6 +92,26 @@ def check_start_joints(start_joints, joint_names):
     return None
 
 
+def check_preferred_joints(preferred_joints, joint_names):
+    """Why this preferred configuration is unusable, or None if it is fine.
+
+    OPTIONAL, unlike start_joints: empty means no preference (an older
+    client's goal reads as empty). Anything else must be a full, finite
+    configuration in the planner's joint order.
+    """
+    if not len(preferred_joints):
+        return None
+    if len(preferred_joints) != len(joint_names):
+        return "preferred_joints has %d values, expected 0 or %d (%s)" % (
+            len(preferred_joints),
+            len(joint_names),
+            ", ".join(joint_names),
+        )
+    if not all(math.isfinite(float(v)) for v in preferred_joints):
+        return "preferred_joints contains a non-finite value"
+    return None
+
+
 ROBOT_DESCRIPTION_TOPIC = "/arm/robot_description"
 # No `config` = the example robot shipped in the image, planned standalone.
 EXAMPLE_CONFIG = "example:gen3.yaml"
@@ -499,6 +519,14 @@ class RammpCuroboNode(Node):
             result.message = self._tag("invalid constraint: %s" % why)
             goal_handle.abort()
             return result
+        preferred = list(goal_handle.request.preferred_joints)
+        why = check_preferred_joints(preferred, self.planner.joint_names)
+        if why is not None:
+            result.success = False
+            result.message = self._tag(why)
+            goal_handle.abort()
+            return result
+        preferred = [float(v) for v in preferred] or None
         goal = {
             "position": pos,
             "quat_xyzw": quat,
@@ -506,9 +534,11 @@ class RammpCuroboNode(Node):
             "constraint": constraint is not None and constraint.is_active(),
             "via": via is not None and via.is_active(),
         }
+        if preferred is not None:
+            goal["preferred_joints"] = preferred
         res = self._plan(
             lambda q: self.planner.plan_to_pose(
-                pos, quat, start=q, constraint=constraint, via=via
+                pos, quat, start=q, constraint=constraint, via=via, preferred=preferred
             ),
             goal_handle.request.start_joints,
             log=("pose", goal),
@@ -636,6 +666,10 @@ class RammpCuroboNode(Node):
                 res.joint_traj.duration,
                 speed,
             )
+            if getattr(res, "preferred_mismatch_rad", None) is not None:
+                result.message += ", ending %.1f deg from preferred_joints" % (
+                    math.degrees(res.preferred_mismatch_rad)
+                )
             if res.error:
                 result.message += " — warning: " + res.error
             result.message = self._tag(result.message)

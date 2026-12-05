@@ -195,7 +195,10 @@ def replay(args):
                 else:  # an empty-world session: update_world would keep the last
                     planner._motion_gen.clear_world_cache()
                 res = planner.plan_to_pose(
-                    r["goal"]["position"], r["goal"]["quat_xyzw"], start=r["start"]
+                    r["goal"]["position"],
+                    r["goal"]["quat_xyzw"],
+                    start=r["start"],
+                    preferred=r["goal"].get("preferred_joints"),
                 )
                 rec = {
                     "pair": pid,

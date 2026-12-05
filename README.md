@@ -334,8 +334,8 @@ pushed scene brings its own floor. The three config layers take 29 of the
 cache's 60 boxes, which leaves 31 for a pushed scene.
 
 **Plan from the arm's measured state**, as every caller must anyway. The
-robot config's `retract_config` (also cuRobo's IK seed) is a valid state on
-the chair; the planner warns at start-up on a config where it is not. A
+robot config's `retract_config` (where cuRobo's warm-up starts) is a valid
+state on the chair; the planner warns at start-up on a config where it is not. A
 start inside a layer fails `INVALID_START`, naming the boxes:
 
 ```text

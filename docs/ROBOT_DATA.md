@@ -16,7 +16,7 @@ read-only at `/config/robot/curobo/` in the planner container and selected with
 | File                                     | Says                                                                                                                                                                 | Required       |
 | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
 | `planner.yaml`                           | names the robot file and the start-up world; lists the always-on layers; optional planner settings                                                                   | yes            |
-| robot file (any name, e.g. `robot.yaml`) | cuRobo's robot config: root link, tool link, planned joints, collision spheres, self-collision, locked joints, IK seed (`retract_config`), and a `model_check` block | yes            |
+| robot file (any name, e.g. `robot.yaml`) | cuRobo's robot config: root link, tool link, planned joints, collision spheres, self-collision, locked joints, retract (`retract_config`), and a `model_check` block | yes            |
 | kinematics reference (JSON)              | the arm's joints below its base, as the spheres were fitted on them (`model_check.kinematics_reference`)                                                             | yes            |
 | start-up world (e.g. `world.yaml`)       | `base_frame` equal to the robot file's root link; the scene the planner starts with; replaced by the first `set_world` push                                          | yes            |
 | layer files                              | always-on obstacles (the chair, the person), each with `meta.padding_assumed_m`                                                                                      | only if listed |
@@ -45,9 +45,9 @@ the planner with an empty `/config/robot`, and a fallback would plan against
 the image's stale geometry.
 
 Robots should carry their own copy of the robot file (a new image then can
-never change their spheres or IK seed); `example:` is allowed and visible.
+never change their spheres or retract_config); `example:` is allowed and visible.
 A copied robot file does not follow a re-bake of the example: when a new image
-re-bakes the example's spheres or seed, re-copy the file deliberately.
+re-bakes the example's spheres or retract_config, re-copy the file deliberately.
 
 ## `planner.yaml`
 
@@ -77,7 +77,7 @@ The planner reads these fields; the example's values are given for orientation
 | `robot_cfg.kinematics.base_link`                                                     | the root link: the frame plans, worlds and layers are in                                                                | `arm_mount`                               |
 | `robot_cfg.kinematics.ee_link`                                                       | the tool link goals are given for                                                                                       | `arm_tool_frame`                          |
 | `robot_cfg.kinematics.cspace.joint_names`                                            | the planned joints, in order (also the order of every returned plan)                                                    | `arm_joint_1` .. `arm_joint_7`            |
-| `robot_cfg.kinematics.cspace.retract_config`                                         | the IK seed, not a home pose                                                                                            | bent-elbow family (`arm_joint_3` near pi) |
+| `robot_cfg.kinematics.cspace.retract_config`                                         | where warm-up starts; not a home pose, and not the IK seed of a plan                                                    | bent-elbow family (`arm_joint_3` near pi) |
 | `robot_cfg.kinematics.lock_joints`                                                   | joints held fixed, by their actuated joint only (cuRobo folds in mimics)                                                | `arm_robotiq_85_left_knuckle_joint: 0.0`  |
 | `robot_cfg.kinematics.urdf_path`                                                     | the sentinel `from_robot_description`: the model comes from the topic                                                   | `from_robot_description`                  |
 | `robot_cfg.kinematics.collision_spheres`, `collision_link_names`, `self_collision_*` | the collision model                                                                                                     | audited Gen3 + 2F-85 spheres              |
