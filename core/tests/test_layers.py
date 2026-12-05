@@ -165,7 +165,9 @@ def _curobo_stand_in(monkeypatch):
     cuRobo or a GPU. Stand-in modules take the places of cuRobo, torch and
     warp, and MotionGen records in `events`, in order, the world it is built
     with ("built", keys), its warm-up ("warmup",) and each world it loads
-    ("loaded", keys). What only cuRobo computes, a test sets on the returned
+    ("loaded", keys); `config` holds MotionGenConfig's keyword arguments and
+    `warmup_graph` the warm-up's enable_graph. What only cuRobo computes, a
+    test sets on the returned
     namespace: `feasible`, the verdict of every constraint check, and
     `spheres(q)`, FK's collision spheres at controller-order joints q,
     (n, 4). The joint limits are 3.2 rad either way."""
@@ -204,12 +206,17 @@ def _curobo_stand_in(monkeypatch):
 
         def warmup(self, enable_graph):
             stand_in.events.append(("warmup",))
+            stand_in.warmup_graph = enable_graph
 
         def update_world(self, world):
             stand_in.events.append(("loaded", list(world.data["cuboid"])))
 
         def check_constraints(self, state):
             return types.SimpleNamespace(feasible=np.array([stand_in.feasible]))
+
+    def load_config(robot, world, **kwargs):
+        stand_in.config = kwargs
+        return world
 
     def module(name, **attributes):
         stand_in_module = types.ModuleType(name)
@@ -232,9 +239,7 @@ def _curobo_stand_in(monkeypatch):
     module(
         "curobo.wrap.reacher.motion_gen",
         MotionGen=MotionGen,
-        MotionGenConfig=types.SimpleNamespace(
-            load_from_robot_config=lambda robot, world, **_: world
-        ),
+        MotionGenConfig=types.SimpleNamespace(load_from_robot_config=load_config),
         MotionGenPlanConfig=dict,
     )
     limits = {"position": np.array([[-3.2] * 7, [3.2] * 7]), "velocity": np.ones(7)}
@@ -756,6 +761,23 @@ def test_strict_loader_changes_nothing_else_about_yaml(tmp_path):
         path.write_text(text)
         with pytest.raises(yaml.YAMLError, match=problem):
             load_layer(path)
+
+
+def test_merge_precedence_with_repeated_alias(tmp_path):
+    path = tmp_path / "layer.yaml"
+    path.write_text(
+        "layer: block\n"
+        "meta:\n"
+        "  base: &base {position: [0, 0, 0], dims: [1, 1, 1]}\n"
+        "  wide: &wide {<<: *base, dims: [2, 2, 2]}\n"
+        "obstacles:\n"
+        "  - {<<: [*base, *wide, *base], name: cube}\n"
+        "  - {<<: [*base, *wide, *base], name: long, dims: [1, 1, 3]}\n"
+    )
+
+    cube, long_box = load_layer(path).obstacles
+    assert cube.dims == [1.0, 1.0, 1.0]
+    assert long_box.dims == [1.0, 1.0, 3.0]
 
 
 def test_scene_layers_resolve_next_to_the_scene_and_never_from_cwd(
@@ -2181,14 +2203,14 @@ def test_the_chair_warms_up_in_its_scene_and_then_loads_its_layers(
     # the spheres no joint moves are the ones the generator keeps every layer
     # clear of, and not the one arm_joint_1 swings into the lap
     assert planner._fixed_spheres.tolist() == stand_in.fixed.tolist()
-    # the retract is cuRobo's IK seed, and the start-up log says why it is no
+    # the retract is where cuRobo warms up, and the start-up log says why it is no
     # valid start here: the 5 cm sphere at the lap's centre is in it by its
     # radius and the half-width to the lap's nearest padded face, and reaches
     # the forearms resting just above and behind it
     lap = next(box for box in planner.world_boxes if box["name"] == "person/thighs")
     arms = next(b for b in planner.world_boxes if b["name"] == "person/forearms")
     assert [m for level, m in messages if level == logging.WARNING] == [
-        "the IK seed (retract_config) is not a valid state in this world: "
+        "retract_config (the warm-up start) is not a valid state in this world: "
         "constraint violation at state; collides with person/thighs (%.0f mm), "
         "person/forearms (%.0f mm) — plans still work from valid starts; a "
         "chair seed is #20"
@@ -2861,3 +2883,83 @@ def test_bare_layer_name_in_the_image_is_refused_with_the_example_hint(tmp_path)
         load_layers(["gen3.yaml"], relative_to=tmp_path, listed_in="scene.yaml")
     assert "write example:gen3.yaml" in str(exc.value)
     assert str(tmp_path / "gen3.yaml") in str(exc.value)
+
+
+def test_the_ik_seed_count_reaches_motion_gen_at_construction(
+    urdf_level, tmp_path, monkeypatch
+):
+    stand_in = _curobo_stand_in(monkeypatch)
+    CuRoboPlanner.from_config(_chair(tmp_path / "default"), urdf_path=urdf_level)
+    assert "num_ik_seeds" not in stand_in.config  # unset: cuRobo's own 32
+    # set: at construction, where warm-up records its CUDA graphs for it
+    # (changing a seed count per plan replays those graphs at the wrong size)
+    CuRoboPlanner.from_config(
+        _chair(tmp_path / "set", "planner: {num_ik_seeds: 512}\n"),
+        urdf_path=urdf_level,
+    )
+    assert stand_in.config["num_ik_seeds"] == 512
+    # refused before any GPU work: cuRobo would take any of these
+    for bad in ("0", "-4", "true", "512.5", "'512'"):
+        with pytest.raises(ValueError, match="num_ik_seeds must be a positive"):
+            CuRoboPlanner.from_config(
+                _chair(tmp_path / ("bad" + bad), "planner: {num_ik_seeds: %s}\n" % bad),
+                urdf_path=urdf_level,
+            )
+
+
+def test_held_preset_parameters_are_validated(urdf_level, tmp_path, monkeypatch):
+    _curobo_stand_in(monkeypatch)
+    for key, bad in (
+        ("held_preset_ik_answers", ("0", "-1", "true", "4.5", "'4'")),
+        ("max_preset_shape_deg", ("-1", "nan", "inf", "true", "'20'")),
+    ):
+        for b in bad:
+            with pytest.raises(ValueError, match=key + " must be"):
+                CuRoboPlanner.from_config(
+                    _chair(tmp_path / (key + b), "planner: {%s: %s}\n" % (key, b)),
+                    urdf_path=urdf_level,
+                )
+    ok = CuRoboPlanner.from_config(
+        _chair(
+            tmp_path / "ok",
+            "planner: {held_preset_ik_answers: 8, max_preset_shape_deg: 0}\n",
+        ),
+        urdf_path=urdf_level,
+    )
+    assert (ok.held_preset_ik_answers, ok.max_preset_shape_deg) == (8, 0.0)
+
+
+def test_graph_fallback_warms_the_graph_and_engages_it_after_a_failed_attempt(
+    urdf_level, tmp_path, monkeypatch
+):
+    stand_in = _curobo_stand_in(monkeypatch)
+    off = CuRoboPlanner.from_config(_chair(tmp_path / "off"), urdf_path=urdf_level)
+    assert stand_in.warmup_graph is False
+    # cuRobo would engage the graph after 3 failed attempts on its own
+    assert off._plan_config()["enable_graph_attempt"] is None
+    on = CuRoboPlanner.from_config(
+        _chair(tmp_path / "on", "planner: {graph_fallback: true}\n"),
+        urdf_path=urdf_level,
+    )
+    assert stand_in.warmup_graph is True
+    plan = on._plan_config()
+    assert (plan["enable_graph"], plan["enable_graph_attempt"]) == (False, 1)
+
+
+def test_reseed_each_plan_resets_curobo_before_every_plan(
+    urdf_level, tmp_path, monkeypatch
+):
+    _curobo_stand_in(monkeypatch)
+    planner = CuRoboPlanner.from_config(
+        _chair(tmp_path / "reseed", "planner: {reseed_each_plan: true}\n"),
+        urdf_path=urdf_level,
+    )
+    calls = []
+    ik = "MotionGenStatus.IK_FAIL"
+    planner._motion_gen.reset = lambda reset_seed: calls.append(("reset", reset_seed))
+    planner._motion_gen.plan_single = lambda *_: calls.append("pose") or _failed(ik)
+    planner._motion_gen.plan_single_js = lambda *_: calls.append("js") or _failed(ik)
+    planner.plan_to_pose([0.5, 0.0, 0.5], [0, 0, 0, 1], start=[0.0] * 7)
+    planner.plan_to_joints([0.2] * 7, start=[0.0] * 7, method="js")
+    # the generators AND the graph planner's roadmap, before each plan
+    assert calls == [("reset", True), "pose", ("reset", True), "js"]

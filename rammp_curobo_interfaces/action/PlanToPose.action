@@ -75,6 +75,33 @@ uint8 hold 0
 # trajectory is not understood. Its hold engages at at_fraction, NOT at the
 # start, so unlike `hold` it does not constrain the start pose.
 ApproachVia approach_via
+# --- appended 2026-12-02 (#81). Appended at the very end with an empty
+# default, so an older client's goal reads as empty: a MINOR bump under the
+# same carve-out as above.
+#
+# `preferred_joints`: the joint configuration the plan should END near (rad,
+# the same joint order as start_joints). A pose has many joint solutions on
+# a 7-DoF arm (elbow up or down, the wrist flipped); without this, cuRobo
+# picks the one nearest the START. With it, the goal's IK is pulled toward
+# this configuration instead (its null-space target) and seeded from it and
+# from the start.
+#
+# A STRONG NUDGE, NOT A GUARANTEE: the pose is still the goal, so the plan
+# ends at the requested pose on whichever solution IK converges to, and that
+# is usually, not always, the one nearest this configuration, even when it
+# solves the pose exactly (trajopt can end on another solution). The result
+# message says how far the end landed from it (max joint difference, deg).
+#
+# WINDING: a joint whose limits span 2*pi or more (the Gen3's joints 1, 3, 5
+# and 7) takes the value 2*pi*k from the one given that is nearest the start
+# (or the next turn in, if that one is past a limit), so +179 deg and
+# -181 deg ask for the same thing. Every value is then clamped to the
+# planning limits.
+#
+# Empty (the default) = no preference: exactly the behaviour before this
+# field existed. A non-empty vector of the wrong length or with a non-finite
+# value fails the goal.
+float64[] preferred_joints
 ---
 bool success
 string message                              # failure explanation when !success

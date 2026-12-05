@@ -21,7 +21,7 @@ core/                     Layer 1 — pip package `rammp-curobo`: pure-Python
                           cuRobo wrapper, NO ROS imports (the shipped
                           examples only; the robot model is a URDF path
                           you pass)
-rammp_curobo_interfaces/  ROS 2 action/srv definitions (dependency-free)
+rammp_curobo_interfaces/  ROS 2 action/srv definitions (with shared arm collision boxes)
 rammp_curobo_ros/         Layer 2 — plan-only planner node + tour_demo
                           (the showcase: 4 random points chain-planned
                           into one merged trajectory; nothing moves)
@@ -87,9 +87,10 @@ python3 -m pip install "warp-lang==1.5.1"  # v0.7.8 needs warp 1.5.x
 ```bash
 git clone <this-repo> ~/RAMMP-CuRobo && cd ~/RAMMP-CuRobo
 python3 -m pip install --user --no-build-isolation -e ./core
+mkdir -p deps && vcs import deps < rammp.repos   # rammp_arm_interfaces, pinned
 source /opt/ros/humble/setup.zsh
 colcon build --symlink-install \
-    --packages-select rammp_curobo_interfaces rammp_curobo_ros
+    --packages-select rammp_arm_interfaces rammp_curobo_interfaces rammp_curobo_ros
 ```
 
 ### 4. Arm driver workspace (only for executing on this bench)
@@ -147,6 +148,10 @@ That's the whole service: `/rammp_curobo/plan_to_pose` and
 plan from (`start_joints`, **required** — the planner has no view of any
 arm) and return the trajectory; `/rammp_curobo/blend` joins plans they
 returned into one that doesn't stop between them, each at its own speed.
+The obstacles are a world file (`/rammp_curobo/set_world`), or boxes in a
+request. `/rammp_curobo/add_obstacles` appends to the shared pool of added
+boxes, and `/rammp_curobo/update_scene` edits or replaces that pool. Both
+`set_world` and `/reset` clear it.
 See **INTEGRATION.md** for client code, and **docker/** to run the same thing as a container. With the arm on the
 MEBot wheelchair, point `config:` at the chair's own files, which ship with
 that robot rather than in this image (see **Obstacle layers** below).
@@ -329,8 +334,8 @@ pushed scene brings its own floor. The three config layers take 29 of the
 cache's 60 boxes, which leaves 31 for a pushed scene.
 
 **Plan from the arm's measured state**, as every caller must anyway. The
-robot config's `retract_config` (also cuRobo's IK seed) is a valid state on
-the chair; the planner warns at start-up on a config where it is not. A
+robot config's `retract_config` (where cuRobo's warm-up starts) is a valid
+state on the chair; the planner warns at start-up on a config where it is not. A
 start inside a layer fails `INVALID_START`, naming the boxes:
 
 ```text
@@ -469,7 +474,7 @@ that cuRobo honours them.
 | `pip install -e` fails (`build_editable` hook / permission denied)                               | old pip + isolated build env; use `python3 -m pip install --user --no-build-isolation -e ./core`                                                                                                                                                         |
 | pytest crashes collecting (`No module named '_pytest.scope'`)                                    | user-site anyio plugin vs system pytest; repo `pytest.ini` disables it (`-p no:anyio`) — run pytest from the repo root                                                                                                                                   |
 | first plan takes minutes                                                                         | one-time CUDA kernel compile (warmup); subsequent runs ~20 s init, ~0.2-2 s per plan                                                                                                                                                                     |
-| `plan_single_js` fails / `DT_EXCEPTION` on older Jetson wheels                                   | known torch-wheel cuSOLVER gap; `joint_space_method: auto` falls back to FK-pose planning automatically. Keep `enable_graph: false` on Jetson always                                                                                                     |
+| `plan_single_js` fails / `DT_EXCEPTION` on older Jetson wheels                                   | known torch-wheel cuSOLVER gap; `joint_space_method: auto` falls back to FK-pose planning automatically. The graph planner needs the image's cuSOLVER 11.7: never enable it on a bare JetPack host                                                       |
 | plan succeeds but joints differ from a joint goal                                                | FK-pose fallback reached the POSE via another joint family — check `goal_mismatch_rad` before acting on it                                                                                                                                               |
 | goal aborted: "start_joints is required"                                                         | `start_joints` is not optional — the planner has no view of any arm, so the caller must send the configuration to plan from                                                                                                                              |
 | node exits 1: "no model on /arm/robot_description"                                               | `arm_state_publisher` is not running in this ROS domain (or not discoverable) — start it, then the planner                                                                                                                                               |

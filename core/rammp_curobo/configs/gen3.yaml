@@ -25,8 +25,8 @@ layers: []                           # obstacle layer files composed into EVERY
 joint_names: [arm_joint_1, arm_joint_2, arm_joint_3, arm_joint_4, arm_joint_5, arm_joint_6, arm_joint_7]
 
 # No home/start pose here on purpose: the planner is told where to start on
-# every call (issue #6). The IK seed lives in the robot YAML's
-# retract_config, baked by scripts/bake_robot_config.py.
+# every call (issue #6). The robot YAML's retract_config, baked by
+# scripts/bake_robot_config.py, is only where warm-up starts.
 
 planner:
   interpolation_dt: 0.02             # dense waypoints replay smoothest on the JTC
@@ -35,8 +35,9 @@ planner:
                                      # successes into failures (v0.7.8 discards the
                                      # valid trajectory when all attempts fail)
   enable_finetune: true              # false = ~2x faster planning, less smooth
-  enable_graph: false                # KEEP OFF on Jetson: the PRM planner needs a
-                                     # cuSOLVER newer than JetPack ships (torch.svd)
+  enable_graph: false                # the PRM planner from the first attempt; it needs
+                                     # the image's cuSOLVER 11.7 (torch.svd), which a
+                                     # bare JetPack host lacks
   collision_cache_obb: 60            # headroom for live set_world/update_world
                                      # additions (cache overflow raises)
   collision_cache_mesh: 10
@@ -69,6 +70,29 @@ planner:
                                       # REFUSED, and so is a goal whose held
                                       # components disagree with the start by more
                                       # than this (the start is part of the hold).
+  num_ik_seeds: null                 # IK's random seeds per attempt (null = cuRobo's
+                                     # 32). IK ranks its solutions nearest the start
+                                     # first, but 32 seeds often miss the nearest
+                                     # ones; 512 find them reliably (bench/).
+                                     # Fixed at start-up: warm-up records CUDA
+                                     # graphs for it
+  reseed_each_plan: false            # rewind cuRobo's random generators (and clear
+                                     # the graph planner's roadmap) before every
+                                     # plan: one request, one plan, to ~1e-3 rad
+  graph_fallback: false              # warm up the graph planner and switch it on for
+                                     # the rest of a plan once an attempt fails
+                                     # trajopt; on the Jetson it needs the image's
+                                     # cuSOLVER 11.7 (verified on an Orin)
+  held_preset_ik_answers: 128        # plan_to_joints HOLD_LEVEL (GoToPreset with a
+                                     # held object): IK answers to choose the goal
+                                     # configuration from (at most num_ik_seeds)
+  max_preset_shape_deg: 20.0         # ... refused (PRESET_SHAPE) when that
+                                     # configuration's joints 1-4 (the arm; a
+                                     # Gen3-family assumption) are farther than
+                                     # this from the preset's. Tune on the arm:
+                                     # raise it if a held move you would accept is
+                                     # refused, lower it if one ends visibly out of
+                                     # the preset's shape
   warmup: true                       # first-run kernel compile at init, not mid-task
 
 tool:

@@ -60,9 +60,9 @@ OUT = REPO / "core" / "rammp_curobo" / "configs" / "robot_gen3_2f85.yaml"
 UPSTREAM_URDF = REPO / "core" / "tests" / "data" / "arm_level.urdf"
 MOVES = REPO / "core" / "tests" / "data" / "robot_gen3_2f85_moves.yaml"
 
-# The IK seed baked into cspace.retract_config, and the ONLY place this
+# The pose baked into cspace.retract_config, and the ONLY place this
 # pose is defined. The planner deliberately holds no pose of its own
-# (issue #6) — it reads the seed back out of the baked file. cuRobo's
+# (issue #6) — it reads this back out of the baked file. cuRobo's
 # bundled Gen3 retract sits in the OPPOSITE elbow family, which makes every
 # crossing plan wind; joint_3 must stay near +pi.
 RETRACT_POSE = [0.0, 0.262, 3.142, -2.269, 0.0, 0.960, 1.571]

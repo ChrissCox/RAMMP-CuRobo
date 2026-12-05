@@ -2,10 +2,10 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>rammp_curobo_interfaces</name>
-  <version>2.0.2</version>
+  <version>2.1.0</version>
   <description>Action/service definitions for the rammp_curobo planner node.
-    Dependency-free by policy (std interface packages only, no logic) so any
-    RAMMP module can depend on it without pulling in the GPU stack.</description>
+    Uses shared RAMMP arm interfaces for collision boxes and has no GPU
+    dependencies.</description>
   <maintainer email="chrisman4247@gmail.com">RAMMP</maintainer>
   <license>Apache-2.0</license>
 
@@ -13,6 +13,7 @@
   <buildtool_depend>rosidl_default_generators</buildtool_depend>
 
   <depend>geometry_msgs</depend>
+  <depend>rammp_arm_interfaces</depend>
   <depend>trajectory_msgs</depend>
 
   <exec_depend>rosidl_default_runtime</exec_depend>

@@ -12,6 +12,119 @@ that heading to the new version and bumps the five places the number lives.
 
 ## [Unreleased]
 
+## [2.1.0] — 2026-12-05
+
+A minor release. A pose goal can be steered onto the arm's preferred IK
+branch with `PlanToPose.preferred_joints` (#81, #83), and a held container can
+be carried to a preset's arm shape without tipping it with `PlanToJoints.hold`
+(`HOLD_LEVEL`, #84). A capability engine in another container can add, move,
+remove and replace collision boxes over ROS (`/rammp_curobo/add_obstacles`,
+`/rammp_curobo/update_scene`; #53, #71, #80), and plans can be made repeatable
+(#74). `PlanToPose` and `PlanToJoints` each gain one field appended at the end
+of the goal, defaulting to today's behaviour, so `kinova_arm_ros2` needs no
+adoption commit; it uses the new fields in kinova-gen3-ros2#93 and #94. The
+shared types come from rammp-interfaces-ros2 v2.3.0 (`rammp.repos`, #86); a
+caller of the new services needs them too, from that release or a rammp-base
+built on it (2.4.0-jp6).
+
+### Added
+
+- **`PlanToPose.preferred_joints`: choose the IK branch a pose goal ends on**
+  (#81). A pose goal used to end on whichever joint solution cuRobo's IK
+  found nearest the start (on gen_1_5, a carry back to home's tool pose ended
+  with joint 1 at 70 deg and joint 3 at -123 deg, home's are 27 and 179).
+  cuRobo v0.7.8's `plan_single` seeds the goal IK from the start and uses it
+  as the null-space target; the robot file's `retract_config` never steers
+  it. A non-empty `preferred_joints` (rad, `start_joints`' order) replaces
+  that target and leads the seeds (`[preferred, start]`). Continuous joints
+  take the winding nearest the start, then every joint is clamped into the
+  planning limits. A strong nudge, not a guarantee: the result message says
+  how far the end landed from it. Appended at the end of the goal with an
+  empty default: MINOR (CONTRIBUTING's carve-out). In the library,
+  `plan_to_pose(..., preferred=)` and `PlanResult.preferred_mismatch_rad`.
+  It overrides cuRobo's PRIVATE `MotionGen._solve_ik_from_solve_state` for
+  that plan; a GPU test pins upstream's method.
+- **`/rammp_curobo/add_obstacles`: boxes into the collision world over ROS, no
+  file** (#53, #71). `rammp_arm_interfaces/srv/AddObstacles` carries
+  `CollisionBox[]` (name, pose, dims) in `frame_id` `arm_mount`; the boxes join
+  the current world. `update_scene` can remove them, and `/reset` and
+  `set_world` clear them. A repeated name, another frame, a non-unit orientation or
+  a dim of 0 refuses the call whole. In the library,
+  `CuRoboPlanner.add_obstacles(obstacles)`, and
+  `geometry.quat_xyzw_to_euler_deg`. New service: MINOR.
+- **`/rammp_curobo/update_scene` edits the shared pool of added boxes** (#53).
+  Moves and removals target existing added boxes by name, including boxes
+  supplied by `add_obstacles`. A replacement sets the entire pool, and an
+  empty replacement clears it. `set_world` and `/reset` also clear it.
+  Wait for a successful reply before sending a plan goal. The reply includes
+  `world_boxes` and `world_capacity`. The Python API is
+  `CuRoboPlanner.update_scene(boxes, remove, replace)`. The new service uses
+  the shared `rammp_arm_interfaces/msg/CollisionBox` type. New service: MINOR.
+- **`rammp_curobo_ros` depends on `rammp_arm_interfaces`**, the shared contract
+  in rammp-interfaces-ros2, for `AddObstacles`; it serves that service and
+  calls nothing of the arm's. `rammp.repos` pins it at v2.3.0 (import into `deps/` with
+  `vcs import`); CI, the image, `make colcon` and `make sim-build` build it from
+  that pin. It needs `ros-humble-control-msgs`.
+- **Repeatable plans: three planner keys, all off by default** (cuRobo's own
+  behaviour unchanged). `num_ik_seeds` (cuRobo's 32 often miss the IK solutions
+  nearest the start, so one request lands on a different goal configuration
+  from call to call; 512 find them; fixed at start-up), `reseed_each_plan`
+  (rewind cuRobo's generators and the graph planner's roadmap before every
+  plan) and `graph_fallback` (warm up the graph planner and switch it on for
+  the rest of a plan after a failed attempt). New config keys: MINOR.
+- **Node parameter `plan_log`**: a JSONL file to append every plan request to,
+  with the collision world it was planned in and the result. `""` (the
+  default) logs nothing.
+- **`bench/`**: `sweep_bench.py` measures how far and how repeatably plans swing
+  the arm on the chair, and replays a `plan_log`; `Dockerfile.x86` builds
+  cuRobo v0.7.8 for an Ampere desktop GPU. Not in the image.
+- **`PlanToJoints.hold`: carry a held container to a preset's arm shape**
+  (`HOLD_NONE=0`, `HOLD_LEVEL=1`, values as `PlanToPose`'s). `HOLD_LEVEL`
+  ends at the target's tool position and arm shape (joints 1-4) with the
+  start's tool tilt and the target's approach heading, the wrist free to
+  roll, so the final joints are not `target_joints` and `goal_mismatch_rad` is
+  measured to the configuration the planner chose. No `HOLD_FIXED`: any other
+  value fails the goal ("invalid constraint"). Appended at the end of the
+  goal, default 0: MINOR (CONTRIBUTING's carve-out).
+  In the library, `plan_to_joints(..., hold=HOLD_LEVEL)`, with params
+  `held_preset_ik_answers` (128) and `max_preset_shape_deg` (20.0) and
+  statuses `IK_FAIL` and `PRESET_SHAPE`; the node forwards the field and
+  appends the planner's note (distance from the preset) to the result message.
+- **`plan_to_pose(..., preferred_exact=True)`** (library): every goal-IK seed
+  is `preferred` (one known to solve the pose), so all IK solutions converge
+  to it; needs `preferred`, else `BAD_PREFERRED`. An exact plan also clears
+  cuRobo 0.7.8's stale LBFGS `best_q`, so later plans are unaffected.
+
+### Fixed
+
+- **The docs no longer call `retract_config` the IK seed.** cuRobo seeds a
+  plan's goal IK from the start; `retract_config` is where warm-up starts.
+  The start-up warning about it now says so.
+- **YAML merge lists keep obstacle dimensions stable across PyYAML versions.**
+  Earlier mappings take precedence over later ones, and explicit keys in the
+  obstacle still override merged defaults.
+- **CUDA linear algebra works in the Jetson image**, so the graph planner can
+  run there. The jp6/cu126 torch wheel was built against cuSOLVER 11.7.1.2 and
+  JetPack ships 11.6.4.69, so every CUDA linalg op (svd, inv, eigh, ...) died at
+  first use with an undefined symbol; plain planning never calls one. The image
+  installs NVIDIA's cuSOLVER 11.7.1.2 Tegra package (the build fails if the
+  symbol is still missing), and the planner no longer routes linalg to MAGMA,
+  which the wheel does not have. On x86, whose wheels do have MAGMA, CUDA
+  linalg (only the graph planner's) now uses torch's default backend.
+- **A plan request no longer slows with the goals served before it** (#78).
+  The three action servers kept every finished goal for rclpy's default
+  `result_timeout` of 900 s, and each request cost more the more were kept:
+  about 1 ms per 100 goals on a desktop, and on the Orin a blend check went
+  from 34 ms to 219 ms after 60 fridge opens in 13 minutes. They now keep a
+  finished goal for 10 s. A client that asks for the result when its goal is
+  accepted (rclpy's and rclcpp's clients, `ros2 action send_goal`) sees no
+  difference; one that asks more than 10 s after the plan ended gets no
+  result.
+- **`/reset` works on a profile whose boot world is `world_empty.yaml` with
+  config layers.** It restored the boot world through `update_world`, which
+  refuses a scene with no boxes of its own, so the reset failed with an ERROR
+  and the pushed world stayed. It now installs the boot world directly.
+
 ## [2.0.2] — 2026-11-17
 
 A patch release: the image's Cyclone DDS config no longer lists an
@@ -609,4 +722,5 @@ claim about all of it:
 [2.0.0]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v1.1.0...v2.0.0
 [2.0.1]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.0...v2.0.1
 [2.0.2]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.1...v2.0.2
-[unreleased]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.2...HEAD
+[2.1.0]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.2...v2.1.0
+[unreleased]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.1.0...HEAD

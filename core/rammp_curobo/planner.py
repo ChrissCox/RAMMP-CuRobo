@@ -14,9 +14,10 @@ numpy-backed dataclasses (types.PlanResult / types.Trajectory).
 
 Jetson-specific decisions inherited from RAMMP-Kinova's field notes (do not
 "clean these up" without re-testing on the Orin):
-  * torch linalg is routed to MAGMA and the graph (PRM) planner stays OFF —
-    the Jetson torch wheel's cuSOLVER path lacks cusolverDnXsyevBatched and
-    dies inside torch.svd (DT_EXCEPTION).
+  * the graph (PRM) planner stays OFF unless enable_graph or graph_fallback
+    asks for it: it calls torch.svd, which on the Jetson needs the image's
+    cuSOLVER 11.7 (docker/Dockerfile); JetPack's 11.6 lacks
+    cusolverDnXsyevBatched and every CUDA linalg op dies.
   * plan_to_joints tries native plan_single_js first (verified working on
     the torch 2.10 jp6/cu126 wheel) and falls back to FK-pose planning on
     failure; the graph fallback that killed js planning on older wheels
@@ -27,6 +28,7 @@ Jetson-specific decisions inherited from RAMMP-Kinova's field notes (do not
     buffers are padded and a stale tail is the violent-motion failure mode.
 """
 
+import contextlib
 import logging
 import math
 import time
@@ -34,25 +36,33 @@ from pathlib import Path
 
 import numpy as np
 
-from rammp_curobo import blend, geometry
+from rammp_curobo import blend, geometry, held_preset
 from rammp_curobo.contract import check_robot_dir
 from rammp_curobo.config import PLANNER_DEFAULTS, load_planner_config, resolve_config
 from rammp_curobo import constraints
 from rammp_curobo.constraints import PoseConstraint, ViaPoint
 from rammp_curobo.resample import resample_quintic
 from rammp_curobo.robot_config import load_robot_config
-from rammp_curobo.scene import Scene, load_layers, load_scene, scene_from_obstacles
+from rammp_curobo.scene import (
+    Obstacle,
+    Scene,
+    load_layers,
+    load_scene,
+    scene_from_obstacles,
+)
 from rammp_curobo.types import PlanResult, Trajectory
 from rammp_curobo.validate import validate_trajectory
 from rammp_curobo.world import (
     compose_cuboids,
     point_box_distance,
+    select_layers,
     sphere_box_penetration,
     summarize,
     to_world_config,
 )
 
 log = logging.getLogger("rammp_curobo")
+_WORLD_UNAVAILABLE = "collision world unavailable after a backend write failure"
 
 # blend_legs: a leg must start and end slower than this (cuRobo's plans end
 # within about 0.02 rad/s of rest), and start within this of where the one
@@ -97,6 +107,43 @@ class CuRoboPlanner:
         self.no_pad_names = frozenset(p["no_pad_names"] or [])
         self.joint_space_method = str(p["joint_space_method"])
         self.limit_clamp_rad = float(p["limit_clamp_rad"])
+        # .get: a config dict built before these keys existed gets cuRobo's own
+        self.num_ik_seeds = p.get("num_ik_seeds")
+        if self.num_ik_seeds is not None and (
+            isinstance(self.num_ik_seeds, bool)
+            or not isinstance(self.num_ik_seeds, int)
+            or self.num_ik_seeds < 1
+        ):
+            raise ValueError(
+                "num_ik_seeds must be a positive integer (or null for cuRobo's "
+                "32), got %r" % (self.num_ik_seeds,)
+            )
+        self.reseed_each_plan = bool(p.get("reseed_each_plan", False))
+        self.graph_fallback = bool(p.get("graph_fallback", False))
+        held = PLANNER_DEFAULTS["planner"]
+        self.held_preset_ik_answers = p.get(
+            "held_preset_ik_answers", held["held_preset_ik_answers"]
+        )
+        if (
+            isinstance(self.held_preset_ik_answers, bool)
+            or not isinstance(self.held_preset_ik_answers, int)
+            or self.held_preset_ik_answers < 1
+        ):
+            raise ValueError(
+                "held_preset_ik_answers must be a positive integer, got %r"
+                % (self.held_preset_ik_answers,)
+            )
+        shape = p.get("max_preset_shape_deg", held["max_preset_shape_deg"])
+        if (
+            isinstance(shape, bool)
+            or not isinstance(shape, (int, float))
+            or not math.isfinite(shape)
+            or shape < 0
+        ):
+            raise ValueError(
+                "max_preset_shape_deg must be a finite number >= 0, got %r" % (shape,)
+            )
+        self.max_preset_shape_deg = float(shape)
         self.joint_limit_margin_rad = float(p["joint_limit_margin_rad"])
         if not self.joint_limit_margin_rad >= 0.0:
             raise ValueError(
@@ -125,9 +172,10 @@ class CuRoboPlanner:
         self.base_frame = str(self._robot_cfg["kinematics"]["base_link"])
         # The link plan_to_pose goals and fk() poses are for (arm_tool_frame).
         self.ee_link = str(self._robot_cfg["kinematics"]["ee_link"])
-        # The IK seed / null-space reference, in controller order. A planner
-        # fact (it fixes the elbow family), NOT a statement about where the
-        # arm belongs — this planner has no such opinion (issue #6).
+        # retract_config, in controller order: where warm-up plans from. NOT
+        # the IK seed of a plan (cuRobo seeds a plan's goal IK from the start;
+        # plan_to_pose's `preferred` replaces that), and NOT a statement about
+        # where the arm belongs — this planner has no such opinion (issue #6).
         cspace = self._robot_cfg["kinematics"]["cspace"]
         # The controller's joint order: the config's, which must name the
         # robot file's joints, or the robot file's own order when it names none.
@@ -161,6 +209,9 @@ class CuRoboPlanner:
             )
         self._scene = load_scene(world_path, frame=self.base_frame)
         self._boot_scene = self._scene  # what reset() restores
+        self._added = ()
+        self._world_ignore = ()
+        self._world_ready = True
         # Pure Python, so a bad layer, an overflow or a duplicate box fails
         # here, before any GPU work.
         self._compose(self._scene, allow_empty=True)
@@ -184,10 +235,6 @@ class CuRoboPlanner:
             # crashes in its mesh collision checker otherwise.
             import warp.torch  # noqa: F401
         except ImportError:
-            pass
-        try:
-            torch.backends.cuda.preferred_linalg_library("magma")
-        except Exception:
             pass
         from curobo.geom.sdf.world import CollisionCheckerType
         from curobo.types.base import TensorDeviceType
@@ -223,6 +270,13 @@ class CuRoboPlanner:
                 "mesh": self.collision_cache_mesh,
             },
             collision_activation_distance=self.collision_activation_distance,
+            # at construction, not per plan: warm-up records CUDA graphs for
+            # this many seeds, and replaying them at another count crashes
+            **(
+                {}
+                if self.num_ik_seeds is None
+                else {"num_ik_seeds": int(self.num_ik_seeds)}
+            ),
         )
         self._motion_gen = MotionGen(cfg)
         # cuRobo consumes start states in ITS cspace order, not by name —
@@ -245,7 +299,9 @@ class CuRoboPlanner:
                 )
             else:
                 log.info("Warming up cuRobo (first-run kernel compile)...")
-            self._motion_gen.warmup(enable_graph=self.enable_graph)
+            self._motion_gen.warmup(
+                enable_graph=self.enable_graph or self.graph_fallback
+            )
             log.info("cuRobo warmup complete.")
         if warm_first:
             self._motion_gen.update_world(to_world_config(cuboids))
@@ -255,7 +311,7 @@ class CuRoboPlanner:
         ok, detail = self.check_state_valid(self.retract_pose)
         if not ok:
             log.warning(
-                "the IK seed (retract_config) is not a valid state in this "
+                "retract_config (the warm-up start) is not a valid state in this "
                 "world: %s — plans still work from valid starts; a chair seed "
                 "is #20",
                 detail,
@@ -263,8 +319,8 @@ class CuRoboPlanner:
 
     def _compose(self, scene, ignore=frozenset(), layers=None, allow_empty=False):
         """compose_cuboids with this planner's padding, exemptions and cache,
-        and its config layers unless `layers` says otherwise. `allow_empty`
-        is for construction only (world_empty.yaml): never on a push."""
+        and its config layers unless `layers` says otherwise. Pass
+        `allow_empty` for construction or an install that can clear the cache."""
         return compose_cuboids(
             scene,
             padding=self.world_padding,
@@ -341,6 +397,8 @@ class CuRoboPlanner:
         apply_tool_correction=None,
         constraint=None,
         via=None,
+        preferred=None,
+        preferred_exact=False,
     ):
         """Plan a collision-free trajectory to an end-effector pose.
 
@@ -364,12 +422,47 @@ class CuRoboPlanner:
             BAD_CONSTRAINT: cuRobo's approach metric zeroes the per-step
             pose cost before tstep_fraction, so the hold would not be
             applied for most of the path.
+        preferred: joint positions in controller order the plan should END
+            near: the goal's IK is pulled toward them (its null-space
+            target) and seeded from them and the start, instead of from the
+            start alone. A strong nudge, not a guarantee: the pose is the
+            goal, and trajopt picks among its IK goals by its own cost, which
+            still favours the start. A joint whose limits
+            span 2*pi or more takes the 2*pi winding nearest the start;
+            every joint is then clamped into the planning limits. The
+            result's preferred_mismatch_rad says how close the end came to
+            the values given (continuous joints modulo 2*pi). Even for a
+            configuration that solves the goal pose exactly, trajopt can end
+            on another solution of it.
+            None = the start, cuRobo's own.
+        preferred_exact: for a `preferred` known to solve the goal pose:
+            EVERY goal-IK seed is `preferred`, not just the first, so all
+            of IK's solutions (trajopt's goal candidates) converge to it.
+            Requires `preferred` (else BAD_PREFERRED).
         """
+        if not self._world_ready:
+            return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
         t0 = time.monotonic()
         try:
             self._pose_cost_kwargs(constraint, via)
         except ValueError as exc:
             return PlanResult.failure("BAD_CONSTRAINT", str(exc))
+        if preferred_exact and preferred is None:
+            return PlanResult.failure(
+                "BAD_PREFERRED", "preferred_exact needs preferred"
+            )
+        if preferred is not None:
+            preferred = [float(v) for v in preferred]
+            if len(preferred) != len(self.joint_names):
+                return PlanResult.failure(
+                    "BAD_PREFERRED",
+                    "preferred has %d values for %d joints"
+                    % (len(preferred), len(self.joint_names)),
+                )
+            if not all(math.isfinite(v) for v in preferred):
+                return PlanResult.failure(
+                    "BAD_PREFERRED", "preferred contains a non-finite value"
+                )
         if quat_order == "xyzw":
             wxyz = geometry.xyzw_to_wxyz(quaternion)
         elif quat_order == "wxyz":
@@ -395,6 +488,9 @@ class CuRoboPlanner:
         start, err = self._clamp_to_limits(start, "start")
         if err is not None:
             return PlanResult.failure(*err)
+        asked = preferred  # what the caller sent: the mismatch is measured to it
+        if preferred is not None:
+            preferred = self._preferred_near(preferred, start)
 
         # Refuse a self-contradictory request BEFORE planning. cuRobo does
         # not check a base-frame hold's start itself, so without this a
@@ -414,9 +510,14 @@ class CuRoboPlanner:
         start_state = self._start_state(start)
         goal = Pose(position=self._tensor([xyz]), quaternion=self._tensor([wxyz]))
         try:
-            result = self._motion_gen.plan_single(
-                start_state, goal, self._plan_config(constraint, via)
-            )
+            if self.reseed_each_plan:
+                # the generators AND the graph planner's roadmap, which
+                # otherwise carries over from earlier plans
+                self._motion_gen.reset(reset_seed=True)
+            with self._ik_toward(preferred, preferred_exact):
+                result = self._motion_gen.plan_single(
+                    start_state, goal, self._plan_config(constraint, via)
+                )
         except Exception as exc:
             # cuRobo resets the pose cost metric only on a normal return, so
             # a raise would leave this plan's hold or via in the rollouts and
@@ -439,6 +540,10 @@ class CuRoboPlanner:
         # A plan that ends on the branch can only have detoured, not wound.
         # 'js' only: 'auto' could fall back into this path. A success without
         # final_joints (a subclass's _finish may return one) has no branch.
+        # With a preferred configuration this is unchanged on purpose: the
+        # replan only re-winds, to the same physical configuration, so it
+        # cannot undo the preferred IK branch, and _nearest_branch never
+        # re-winds past a limit (where _preferred_near took the next turn in).
         if out.success and out.final_joints is not None:
             final = [float(v) for v in out.final_joints]
             if self._nearest_branch(final, start) != final:
@@ -457,6 +562,10 @@ class CuRoboPlanner:
                     if res.success:
                         res.goal_mismatch_rad = None
                         res.timing = time.monotonic() - t0
+                        if asked is not None:
+                            res.preferred_mismatch_rad = self._wound_distance(
+                                res.final_joints, asked
+                            )
                         return res
                     out.error = (
                         "plan ends on a 2*pi branch away from the start (it "
@@ -474,7 +583,98 @@ class CuRoboPlanner:
                 return PlanResult.failure(
                     "CONSTRAINT_VIOLATED", bad, timing=time.monotonic() - t0
                 )
+        if out.success and asked is not None and out.final_joints is not None:
+            out.preferred_mismatch_rad = self._wound_distance(out.final_joints, asked)
         return out
+
+    def _preferred_near(self, preferred, start):
+        """`preferred` (controller order, checked) with each joint whose
+        limits span 2*pi or more moved by the 2*pi*k nearest `start` (or the
+        next turn in, where that one is past a limit), then clamped into
+        the planning limits (the URDF's narrowed by joint_limit_margin_rad).
+
+        Without the winding, a start at arm_joint_3 = -178.5 deg against a
+        preferred +179 deg asks IK for a configuration a full turn away,
+        and every plan failed (DT_EXCEPTION, gen_1_5, 2026-12-02)."""
+        lo, hi = (np.asarray(v, dtype=float) for v in self.joint_limits()["position"])
+        m = self.joint_limit_margin_rad
+        lo, hi, wraps = lo + m, hi - m, hi - lo >= 2 * math.pi
+        q = np.asarray(preferred, dtype=float)
+        turns = np.round((np.asarray(start, dtype=float) - q) / (2 * math.pi))
+        q = np.where(wraps, q + 2 * math.pi * turns, q)
+        q = np.where(wraps & (q > hi), q - 2 * math.pi, q)
+        q = np.where(wraps & (q < lo), q + 2 * math.pi, q)
+        return np.clip(q, lo, hi).tolist()
+
+    def _wound_distance(self, q, ref):
+        """The largest joint difference between q and ref, rad; a joint
+        whose limits span 2*pi or more is compared modulo 2*pi."""
+        lo, hi = (np.asarray(v, dtype=float) for v in self.joint_limits()["position"])
+        d = np.asarray(q, dtype=float) - np.asarray(ref, dtype=float)
+        d = np.where(hi - lo >= 2 * math.pi, (d + math.pi) % (2 * math.pi) - math.pi, d)
+        return float(np.abs(d).max())
+
+    @contextlib.contextmanager
+    def _ik_toward(self, preferred, exact=False):
+        """For the block, plan_single's goal IK takes `preferred`
+        (controller order, from _preferred_near) as its null-space target
+        and seeds from [preferred, start]. None changes nothing. `exact`
+        seeds every one of the num_ik_seeds IK seeds from preferred instead.
+
+        cuRobo v0.7.8 has no argument for it: the private
+        MotionGen._solve_ik_from_solve_state hard-codes the start as
+        retract_config and as the one fixed seed (the robot file's
+        retract_config never reaches it). This shadows it on the instance
+        with a copy that differs in those two arguments only, and removes
+        it afterwards, raise or not. test_smoke pins upstream's signature
+        and call: cuRobo 0.8 rewrites them. At most num_ik_seeds seeds go
+        in, and cuRobo pads them to num_ik_seeds with random ones, so the
+        CUDA graphs warm-up recorded keep their shapes."""
+        if preferred is None:
+            yield
+            return
+        mg = self._motion_gen
+        dof = mg._dof
+        target = self._tensor([self._to_curobo_order(preferred)])  # (1, dof)
+        cat = self._torch.cat
+
+        def solve_ik(
+            goal_pose,
+            solve_state,
+            start_state,
+            use_nn_seed,
+            partial_ik_opt,
+            link_poses=None,
+        ):
+            if exact:
+                seeds = target.repeat(solve_state.num_ik_seeds, 1)
+            else:
+                seeds = cat([target, start_state.position.view(1, dof)])
+            return mg.ik_solver.solve_any(
+                solve_state.solve_type,
+                goal_pose,
+                target,
+                seeds[: solve_state.num_ik_seeds].view(1, -1, dof),
+                solve_state.num_trajopt_seeds,
+                solve_state.num_ik_seeds,
+                use_nn_seed,
+                mg.partial_ik_iters if partial_ik_opt else None,
+                link_poses,
+            )
+
+        mg._solve_ik_from_solve_state = solve_ik
+        try:
+            yield
+        finally:
+            del mg._solve_ik_from_solve_state
+            if exact:
+                # Seeds that all start at an optimum leave their solution in
+                # the IK LBFGS optimizer's best_q (only best_cost is reset
+                # per solve) and later plain plans return it as their IK
+                # solution. Zero it so an exact plan leaves no trace.
+                for opt in mg.ik_solver.solver.optimizers:
+                    if hasattr(opt, "best_q"):
+                        opt.best_q.zero_()
 
     def _reset_pose_cost_metric(self):
         from curobo.rollout.cost.pose_cost import PoseCostMetric
@@ -556,7 +756,7 @@ class CuRoboPlanner:
             )
         )
 
-    def plan_to_joints(self, q_goal, start, method=None):
+    def plan_to_joints(self, q_goal, start, method=None, hold=None):
         """Plan a collision-free trajectory to a joint configuration.
 
         method 'auto' (default): try native plan_single_js — exact joint
@@ -569,7 +769,28 @@ class CuRoboPlanner:
         it before executing anything that assumes specific joints. method
         'js': force native plan_single_js with no fallback (what 'auto'
         tries first).
+
+        hold: None or constraints.HOLD_NONE plans as above. HOLD_LEVEL
+        carries a held object to the preset q_goal without changing its
+        tilt: the tool goes to q_goal's tool position, keeping the start's
+        tilt and turned about vertical to q_goal's heading, with the arm
+        (joints 1-4) in q_goal's shape and the wrist rolled to fit, so the
+        END IS NOT q_goal (`method` does not apply). goal_mismatch_rad is
+        then the gap to the configuration it planned to, and `note` says how
+        far the end is from q_goal. Refused as PRESET_SHAPE when the arm would end more
+        than max_preset_shape_deg from q_goal's shape, IK_FAIL when the
+        position is out of reach at the start's tilt. Any other hold
+        (HOLD_FIXED included: a preset cannot keep the whole orientation)
+        is BAD_CONSTRAINT.
         """
+        if not self._world_ready:
+            return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
+        if hold not in (None, constraints.HOLD_NONE, constraints.HOLD_LEVEL):
+            return PlanResult.failure(
+                "BAD_CONSTRAINT",
+                "a joint goal's hold must be HOLD_NONE (0) or HOLD_LEVEL (1), "
+                "got %r" % (hold,),
+            )
         t0 = time.monotonic()
         q_goal = [float(v) for v in q_goal]
         if len(q_goal) != len(self.joint_names):
@@ -584,6 +805,8 @@ class CuRoboPlanner:
         start, err = self._clamp_to_limits(start, "start")
         if err is not None:
             return PlanResult.failure(*err)
+        if hold == constraints.HOLD_LEVEL:
+            return self._plan_held_preset(q_goal, start, t0)
         method = method or self.joint_space_method
 
         if method == "auto":
@@ -603,6 +826,8 @@ class CuRoboPlanner:
         if method == "js":
             goal = self._curobo_state(q_goal)
             try:
+                if self.reseed_each_plan:
+                    self._motion_gen.reset(reset_seed=True)
                 result = self._motion_gen.plan_single_js(
                     self._start_state(start), goal, self._plan_config()
                 )
@@ -628,6 +853,101 @@ class CuRoboPlanner:
         raise ValueError(
             "joint-space method must be 'auto', 'js', or 'fk_pose', got %r" % method
         )
+
+    def _plan_held_preset(self, preset, start, t0):
+        """plan_to_joints(preset, start, hold=HOLD_LEVEL), both checked."""
+        from curobo.types.math import Pose
+
+        lo, hi = self.joint_limits()["position"]
+        continuous = hi - lo >= 2 * math.pi
+        dof = len(self.joint_names)
+        # the raw ee_link pose, as FK gives it: no tool correction
+        pos, preset_xyzw = self.fk(preset)
+        xyzw = held_preset.level_target_quat(self.fk(start)[1], preset_xyzw)
+        # IK's answers nearest the preset: it is their null-space target and
+        # seed. cuRobo returns at most one answer per seed.
+        seed = self._to_curobo_order(preset)
+        try:
+            if self.reseed_each_plan:
+                self._motion_gen.reset(reset_seed=True)
+            ik = self._motion_gen.ik_solver.solve_single(
+                Pose(
+                    position=self._tensor([pos]),
+                    quaternion=self._tensor([geometry.xyzw_to_wxyz(xyzw)]),
+                ),
+                retract_config=self._tensor([seed]),
+                seed_config=self._tensor([[seed]]),
+                return_seeds=min(self.held_preset_ik_answers, self.num_ik_seeds or 32),
+            )
+        except Exception as exc:
+            return PlanResult.failure(
+                "EXCEPTION",
+                "cuRobo IK raised: %s" % exc,
+                timing=time.monotonic() - t0,
+            )
+        sols = ik.solution.detach().cpu().numpy().reshape(-1, dof)
+        ok = ik.success.detach().cpu().numpy().reshape(-1).astype(bool)
+        # shape maths in cuRobo's cspace order (the robot file's, base to tip):
+        # joint_names may reorder the joints, but "joints 1-4" are the chain's
+        to_controller = [self._curobo_joint_names.index(n) for n in self.joint_names]
+        to_curobo = [self.joint_names.index(n) for n in self._curobo_joint_names]
+        sols = sols[ok]
+        preset_c, continuous_c = np.asarray(seed, dtype=float), continuous[to_curobo]
+        if not len(sols):
+            return PlanResult.failure(
+                "IK_FAIL",
+                "no collision-free IK answer for the preset's tool position at the "
+                "start's tilt",
+                timing=time.monotonic() - t0,
+            )
+        goal, arm_deg = held_preset.choose_goal_config(
+            sols, preset_c, continuous_c, max_deg=self.max_preset_shape_deg
+        )
+        goal = goal[to_controller]
+        if arm_deg > self.max_preset_shape_deg:
+            return PlanResult.failure(
+                "PRESET_SHAPE",
+                "at the start's tilt the preset's tool position is at best "
+                "%.1f deg from the preset's arm shape (joints 1-4; "
+                "max_preset_shape_deg %.1f)" % (arm_deg, self.max_preset_shape_deg),
+                timing=time.monotonic() - t0,
+            )
+        res = self.plan_to_pose(
+            pos,
+            xyzw,
+            start,
+            apply_tool_correction=False,
+            constraint=PoseConstraint(hold=constraints.HOLD_LEVEL),
+            preferred=goal.tolist(),
+            preferred_exact=True,
+        )
+        res.timing = time.monotonic() - t0
+        if not res.success or res.final_joints is None:
+            return res
+        # plan_to_pose measured the end to `goal`: that is this goal's gap,
+        # and the caller sent no preferred configuration
+        res.goal_mismatch_rad, res.preferred_mismatch_rad = (
+            res.preferred_mismatch_rad,
+            None,
+        )
+        end = np.asarray(res.final_joints, dtype=float)[to_curobo]
+        end_arm_deg = held_preset.arm_distance_deg(end, preset_c, continuous_c)
+        if end_arm_deg > self.max_preset_shape_deg:
+            # the guard above checked the IK goal; this is where the plan ends
+            return PlanResult.failure(
+                "PRESET_SHAPE",
+                "the held plan ends %.1f deg from the preset's arm shape "
+                "(joints 1-4; max_preset_shape_deg %.1f)"
+                % (end_arm_deg, self.max_preset_shape_deg),
+                timing=res.timing,
+            )
+        res.note = "arm (joints 1-4) %.1f deg and wrist %.1f deg from the preset" % (
+            end_arm_deg,
+            held_preset.arm_distance_deg(
+                end[4:], preset_c[4:], continuous_c[4:], arm_joints=dof - 4
+            ),
+        )
+        return res
 
     def blend_legs(
         self, legs, blend_radii, speed_scales=None, holds=None, hold_orientations=None
@@ -659,6 +979,8 @@ class CuRoboPlanner:
         corners_m on the result: per junction, how close the tool comes to
         the waypoint (0 where it stops).
         """
+        if not self._world_ready:
+            return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
         t0 = time.monotonic()
         n = len(legs)
         if not legs:
@@ -845,7 +1167,7 @@ class CuRoboPlanner:
 
     def update_world(self, world, ignore=()):
         """Replace the scene of the collision world. The layers the planner
-        config lists stay: they are composed into every world.
+        config lists stay. A successful push clears all added boxes.
 
         world: a scene YAML path/name, a Scene, or a list of obstacle dicts
         ({'name', 'position', and 'dims' | 'type'+'radius'(+'height')}).
@@ -871,50 +1193,172 @@ class CuRoboPlanner:
                 resolve_config(world, relative_to=self._config_dir, search_cwd=False),
                 frame=self.base_frame,
             )
-        cuboids, sources = self._compose(scene, ignore=ignore)
-        self._check_fixed_spheres(cuboids, sources, scene)
-        self._motion_gen.update_world(to_world_config(cuboids))
-        # only now that cuRobo holds it: a refused world leaves the planner
-        # describing the world cuRobo kept
-        self._scene = scene
-        self._world_cuboids, self._world_sources = cuboids, sources
-        names = [ignore] if isinstance(ignore, str) else sorted(ignore)
+        names = (ignore,) if isinstance(ignore, str) else tuple(sorted(ignore))
+        cuboids, sources = self._compose(scene, ignore=names)
+        self._install(scene, cuboids, sources, ignore=names)
         log.info(
             "Collision world: %s%s",
             self.world_summary(),
             " (ignoring: %s)" % ", ".join(names) if names else "",
         )
 
+    def _install(self, scene, cuboids, sources, *, added=(), ignore=()):
+        self._check_fixed_spheres(cuboids, sources, scene)
+        world = to_world_config(cuboids) if cuboids else None
+        try:
+            self._write_world(world)
+        except Exception:
+            # cuRobo can raise after changing part or all of the cache.
+            self._world_ready = False
+            try:
+                previous = self._world_cuboids
+                self._write_world(to_world_config(previous) if previous else None)
+            except Exception as recovery:
+                raise RuntimeError(
+                    "%s: could not restore the previous world: %s"
+                    % (_WORLD_UNAVAILABLE, recovery)
+                ) from recovery
+            self._world_ready = True
+            raise
+        self._scene = scene
+        self._added = added
+        self._world_ignore = ignore
+        self._world_cuboids, self._world_sources = cuboids, sources
+        self._world_ready = True
+
+    def _write_world(self, world):
+        if world is None:
+            # An empty load would leave stale boxes enabled. Clearing the
+            # cache alone would leave the roadmap from the old world.
+            self._motion_gen.clear_world_cache()
+            self._motion_gen.reset(reset_seed=False)
+        else:
+            self._motion_gen.update_world(world)
+
+    def add_obstacles(self, obstacles):
+        """Add boxes to the current scene: the world keeps everything it
+        had and gains these. reset() drops them, as does any update_world,
+        which replaces the scene they joined.
+
+        obstacles: dicts in the scene YAML's obstacle schema ({'name',
+        'position', 'dims', optional 'rpy_deg'}), in the planning frame.
+        Validation failures, including a name already in the world,
+        leave the collision cache untouched.
+        Composed without `ignore`: a layer the last update_world left out
+        is back. A dim of 0 is refused here, though a scene file may hold
+        one: padded, it would be a 4 cm box, where a box without a size is
+        a caller's bug.
+        """
+        self._install_added(self._added + self._parse_added(obstacles))
+
+    def update_scene(self, boxes=(), remove=(), replace=False):
+        """Edit the added boxes shared with add_obstacles, by name.
+
+        With replace=True, boxes are the entire pool and remove must be empty.
+        Otherwise, each name in boxes or remove must already be in the pool.
+        The base scene and its active exclusions stay as installed.
+        """
+        boxes = self._parse_added(boxes)
+        remove = tuple(remove)
+        names = [box.name for box in boxes] + list(remove)
+        if len(names) != len(set(names)):
+            raise ValueError("a box name appears more than once in the request")
+        if replace:
+            if remove:
+                raise ValueError("'remove' requires replace=False")
+            added = boxes
+        else:
+            if not names:
+                if not self._world_ready:
+                    raise RuntimeError(_WORLD_UNAVAILABLE)
+                return
+            added_by_name = {box.name: box for box in self._added}
+            unknown = sorted(set(names) - added_by_name.keys())
+            if unknown:
+                raise ValueError("not an added box: %s" % ", ".join(map(repr, unknown)))
+            added_by_name.update((box.name, box) for box in boxes)
+            for name in remove:
+                del added_by_name[name]
+            added = tuple(added_by_name.values())
+        self._install_added(added, ignore=self._world_ignore, allow_empty=True)
+
+    @staticmethod
+    def _parse_added(obstacles):
+        boxes = tuple(Obstacle(dict(o)) for o in obstacles)
+        for box in boxes:
+            if not all(d > 0 for d in box.dims):
+                raise ValueError(
+                    "box %r: 'dims' must be greater than 0, got %r"
+                    % (box.name, box.dims)
+                )
+        return boxes
+
+    def _scene_with_added(self, added):
+        scene = self._scene
+        if not added:
+            return scene
+        return Scene(
+            scene.base_frame,
+            list(scene.obstacles) + list(added),
+            scene.targets,
+            scene.objects,
+            scene.layers,
+        )
+
+    def _install_added(self, added, *, ignore=(), allow_empty=False):
+        # An excluded prop or layer still belongs to the base scene.
+        if ignore:
+            excluded = {
+                "obj_" + obj.name for obj in self._scene.objects if obj.name in ignore
+            }
+            excluded.update(
+                "%s/%s" % (layer.name, box.name)
+                for layer in select_layers([*self._layers, *self._scene.layers])
+                if layer.name in ignore
+                for box in layer.obstacles
+            )
+            conflicts = excluded.intersection(box.name for box in added)
+            if conflicts:
+                raise ValueError(
+                    "added boxes collide with excluded names: %s" % sorted(conflicts)
+                )
+        scene = self._scene_with_added(added)
+        cuboids, sources = self._compose(scene, ignore=ignore, allow_empty=allow_empty)
+        self._install(self._scene, cuboids, sources, added=added, ignore=ignore)
+        log.info("Collision world: %s", self.world_summary())
+
     def reset(self):
         """Back to the world loaded at boot: its scene layers and the
         config's layers as loaded then (no file is re-read, so an edit since
         boot does not leak in, and a layer an `ignore=` push left out is
-        back). Also drops any pose cost metric a plan left, and reseeds
-        cuRobo's random generators. The world is exact; plans are only
-        repeatable in practice: after a reset one request usually plans the
+        back) and clears all added boxes. After the world commits, clearing
+        the pose cost metric and reseeding cuRobo are best-effort. Plans
+        are only repeatable in practice: after a reset a request usually plans the
         same trajectory again, but cuRobo v0.7.8's finetune solvers keep the
         last plan's dt (no public call restores it) and its GPU solve is not
         bit-for-bit repeatable, so plans can differ by ~1e-3 rad. The robot
         model and the warmed-up kernels stay.
         """
+        # Not update_world: it refuses a scene with no boxes of its own,
+        # which the boot scene of world_empty.yaml + config layers is. It
+        # was accepted at boot.
         cuboids, sources = self._compose(self._boot_scene, allow_empty=True)
-        if cuboids:
-            self.update_world(self._boot_scene)
-        else:
-            # An empty boot world (world_empty.yaml, no config layers):
-            # update_world refuses one, since cuRobo would keep the old
-            # world, so disable every box in cuRobo's cache in place.
-            self._motion_gen.clear_world_cache()
-            self._scene = self._boot_scene
-            self._world_cuboids, self._world_sources = cuboids, sources
-            log.info("Collision world: %s", self.world_summary())
-        self._reset_pose_cost_metric()
-        self._motion_gen.reset(reset_seed=True)
+        self._install(self._boot_scene, cuboids, sources)
+        log.info("Collision world: %s", self.world_summary())
+        try:
+            self._reset_pose_cost_metric()
+        except Exception:
+            log.exception("Boot world installed, but pose cost metric cleanup failed")
+        try:
+            self._motion_gen.reset_seed()
+        except Exception:
+            log.exception("Boot world installed, but reseeding cuRobo failed")
 
     # ----------------------------------------------------------------- queries
     @property
     def scene(self):
-        return self._scene
+        """Scene and added boxes from the last committed snapshot."""
+        return self._scene_with_added(self._added)
 
     @property
     def world_name(self):
@@ -924,11 +1368,13 @@ class CuRoboPlanner:
 
     @property
     def world_boxes(self):
-        """The installed collision world, box by box: [{'name', 'layer',
+        """The last committed collision world, box by box: [{'name', 'layer',
         'dims', 'pose'}]. 'name' is the box's key in the world ('table',
         'obj_mug', 'person/lap'), 'layer' is 'scene' or the layer the box
         comes from, 'dims' are padded, and 'pose' is [x, y, z, qw, qx, qy,
-        qz] in the base frame: the boxes cuRobo was given."""
+        qz] in the base frame. If a backend write and its rollback both
+        fail, the snapshot is retained for diagnostics and collision
+        planning is unavailable until the world is restored."""
         return [
             {
                 "name": key,
@@ -940,7 +1386,7 @@ class CuRoboPlanner:
         ]
 
     def world_summary(self):
-        """Where the installed world's boxes come from, on one line, e.g.
+        """Sources of the last committed snapshot (see world_boxes), e.g.
         "25 boxes: scene 0 | config layers: platform 16, person 8 | scene
         layers: floor 1"."""
         return summarize(self._world_sources, [layer.name for layer in self._layers])
@@ -1122,6 +1568,8 @@ class CuRoboPlanner:
         joint limits, self-collision, and the CURRENT collision world. The
         detail of an infeasible state names the world boxes it reaches
         into, deepest first."""
+        if not self._world_ready:
+            return False, _WORLD_UNAVAILABLE
         state = self._curobo_state(q)
         try:
             metrics = self._motion_gen.check_constraints(state)
@@ -1397,9 +1845,11 @@ class CuRoboPlanner:
         kw = {}
         if not self.enable_graph:
             # cuRobo silently ENABLES the graph planner after 3 failed
-            # attempts unless this is None — and the graph planner is the
-            # exact thing the Jetson wheel cannot run. Never let it engage.
-            kw["enable_graph_attempt"] = None
+            # attempts unless this is None. It was never warmed up then, and
+            # on a Jetson image without the Dockerfile's cuSOLVER it cannot
+            # run at all. Never let it engage, unless graph_fallback asks for
+            # it after the first failure.
+            kw["enable_graph_attempt"] = 1 if self.graph_fallback else None
 
         metric_kw = self._pose_cost_kwargs(constraint, via)
         if metric_kw is not None:

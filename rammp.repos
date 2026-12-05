@@ -1,0 +1,12 @@
+# The shared RAMMP interfaces this repo builds against, pinned (REVIEW_RULES
+# M2: a tag or a commit, never a branch). AddObstacles and UpdateScene share
+# rammp_arm_interfaces/msg/CollisionBox. Import with
+#   mkdir -p deps && vcs import deps < rammp.repos
+# (CI, the image and `make colcon` all do).
+repositories:
+  rammp-interfaces-ros2:
+    type: git
+    url: https://github.com/rammp-org/rammp-interfaces-ros2.git
+    # v2.3.0: the fleet's interfaces release; AddObstacles and CollisionBox
+    # arrived in v2.2.0 (rammp-interfaces-ros2#38)
+    version: v2.3.0

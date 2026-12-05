@@ -8,6 +8,8 @@ world never reaches cuRobo on update. The GPU tests (test_smoke.py,
 test_model_parity.py) still prove cuRobo's side; these prove ours.
 """
 
+import contextlib
+import math
 import sys
 import types
 import xml.etree.ElementTree as ET
@@ -17,6 +19,8 @@ import numpy as np
 import pytest
 
 from rammp_curobo import CuRoboPlanner
+from rammp_curobo.config import load_planner_config
+from rammp_curobo.scene import Layer, Obstacle, Scene
 
 DATA = Path(__file__).parent / "data"
 
@@ -188,6 +192,352 @@ def test_update_world_refuses_before_reaching_curobo(
         [{"name": "box", "position": [0.5, 0, 0], "dims": [0.1, 0.1, 0.1]}]
     )
     assert len(sent) == 1 and cpu_planner.scene.base_frame == "arm_mount"
+
+
+def _stub_world(planner, monkeypatch):
+    """Stub cuRobo's world calls on `planner`: returns the list of worlds
+    sent to cuRobo, each as the box keys it held."""
+    geom = types.ModuleType("curobo.geom.types")
+    kinds = dict(sphere=[], cylinder=[], capsule=[], mesh=[])
+    geom.WorldConfig = types.SimpleNamespace(
+        from_dict=lambda d: types.SimpleNamespace(cuboid=list(d["cuboid"]), **kinds)
+    )
+    for name in ("curobo", "curobo.geom"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "curobo.geom.types", geom)
+    sent = []
+    planner._motion_gen = types.SimpleNamespace(
+        update_world=lambda wc: sent.append(set(wc.cuboid)),
+        reset=lambda reset_seed: None,
+        reset_seed=lambda: None,
+    )
+    planner._reset_pose_cost_metric = lambda: None
+    return sent
+
+
+@pytest.fixture
+def world_sent(cpu_planner, monkeypatch):
+    return _stub_world(cpu_planner, monkeypatch)
+
+
+def _box(name, x=0.5):
+    return {"name": name, "position": [x, 0, 0.3], "dims": [0.1, 0.1, 0.1]}
+
+
+def test_add_obstacles_adds_to_the_world_without_replacing_it(cpu_planner, world_sent):
+    before = {o.name for o in cpu_planner.scene.obstacles}
+    assert before  # the kitchen: something to keep
+    cpu_planner.add_obstacles([_box("mug")])
+    cpu_planner.add_obstacles([_box("bowl", x=0.6), _box("jar", x=0.7)])
+    assert {o.name for o in cpu_planner.scene.obstacles} == before | {
+        "mug",
+        "bowl",
+        "jar",
+    }
+    assert {"mug", "bowl", "jar"} <= world_sent[-1] and before <= world_sent[-1]
+
+
+def test_add_obstacles_refuses_a_name_already_in_the_world(cpu_planner, world_sent):
+    cpu_planner.add_obstacles([_box("mug")])
+    with pytest.raises(ValueError, match="mug"):
+        cpu_planner.add_obstacles([_box("cup"), _box("mug", x=0.6)])
+    # refused whole: neither box of the refused call is in the world
+    assert len(world_sent) == 1
+    assert "cup" not in {o.name for o in cpu_planner.scene.obstacles}
+
+
+@pytest.mark.parametrize("dims", [[0, 0.1, 0.1], [0.1, -0.1, 0.1]])
+def test_add_obstacles_refuses_a_box_without_size(cpu_planner, world_sent, dims):
+    # padding would turn a 0 into a 4 cm box: a sizeless detection is a
+    # caller's bug, not a small obstacle
+    with pytest.raises(ValueError, match="dims"):
+        cpu_planner.add_obstacles([dict(_box("mug"), dims=dims)])
+    assert not world_sent
+
+
+def test_reset_drops_added_obstacles_from_an_empty_boot_scene_with_layers(
+    monkeypatch, urdf_level
+):
+    # A chair profile with world_empty.yaml: the boot scene has no boxes of
+    # its own, only the config's layers. update_world refuses such a scene
+    # on a push, but reset must still restore it -- it is the only way an
+    # engine has to take added boxes out.
+    monkeypatch.setattr(CuRoboPlanner, "_init_curobo", lambda self, warmup: None)
+    cfg, cfg_dir = load_planner_config(str(DATA / "mebot" / "planner.yaml"))
+    cfg["world"] = "example:world_empty.yaml"
+    chair = CuRoboPlanner(cfg, cfg_dir, urdf_path=urdf_level)
+    chair._fixed_spheres = np.empty((0, 4))
+    sent = _stub_world(chair, monkeypatch)
+    chair.add_obstacles([_box("mug")])
+    chair.reset()
+    assert chair.scene.obstacles == []
+    assert "mug" not in sent[-1] and any(k.startswith("person/") for k in sent[-1])
+
+
+def test_reset_drops_added_obstacles(cpu_planner, world_sent):
+    boot = [o.name for o in cpu_planner.scene.obstacles]
+    cpu_planner.add_obstacles([_box("mug")])
+    cpu_planner.reset()
+    assert [o.name for o in cpu_planner.scene.obstacles] == boot
+    assert "mug" not in world_sent[-1]
+
+
+@pytest.mark.parametrize("failure", ["pose cost metric", "reseed"])
+def test_reset_commits_boot_world_despite_housekeeping_failure(
+    cpu_planner, world_sent, monkeypatch, caplog, failure
+):
+    boot, _ = cpu_planner._compose(cpu_planner.scene, allow_empty=True)
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.add_obstacles([_box("door")])
+    calls = []
+
+    def housekeeping(step):
+        calls.append(step)
+        if step == failure:
+            raise RuntimeError("injected housekeeping failure")
+
+    monkeypatch.setattr(
+        cpu_planner, "_reset_pose_cost_metric", lambda: housekeeping("pose cost metric")
+    )
+    monkeypatch.setattr(
+        cpu_planner._motion_gen, "reset_seed", lambda: housekeeping("reseed")
+    )
+
+    assert cpu_planner.reset() is None
+    assert world_sent[-1] == set(boot)
+    assert {box["name"] for box in cpu_planner.world_boxes} == set(boot)
+    assert calls == ["pose cost metric", "reseed"]
+    assert any(
+        record.levelname == "ERROR"
+        and "Boot world installed" in record.message
+        and failure in record.message
+        for record in caplog.records
+    )
+    assert cpu_planner.blend_legs([], []).status == "BAD_LEG"
+    with pytest.raises(ValueError, match="not an added box.*door"):
+        cpu_planner.update_scene(remove=["door"])
+
+
+# ---- update_scene: the shared pool of added boxes (#53)
+
+
+def test_update_scene_moves_and_removes_boxes_from_add_obstacles(
+    cpu_planner, world_sent
+):
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.add_obstacles([_box("door"), _box("handle")])
+    moved = dict(_box("door", x=0.7), rpy_deg=[0, 0, 90], dims=[0.1, 0.2, 0.3])
+    cpu_planner.update_scene([moved], remove=["handle"])
+    assert world_sent == [
+        {"obj_table"},
+        {"obj_table", "door", "handle"},
+        {"obj_table", "door"},
+    ]
+    door = next(b for b in cpu_planner.world_boxes if b["name"] == "door")
+    assert door["pose"] == pytest.approx([0.7, 0, 0.3, 0.5**0.5, 0, 0, 0.5**0.5])
+    assert door["dims"] == pytest.approx(
+        np.array([0.1, 0.2, 0.3]) + 2 * cpu_planner.world_padding
+    )
+
+
+def test_replace_sets_and_clears_the_pool(cpu_planner, world_sent):
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.add_obstacles([_box("mug")])
+    cpu_planner.update_scene([_box("door")], replace=True)
+    assert world_sent[-1] == {"obj_table", "door"}
+    cpu_planner.add_obstacles([_box("handle")])
+    assert world_sent[-1] == {"obj_table", "door", "handle"}
+    cpu_planner.update_scene([], replace=True)
+    assert world_sent[-1] == {"obj_table"}
+    assert [o.name for o in cpu_planner.scene.obstacles] == []
+
+
+def test_set_world_clears_both_sources_of_added_boxes(cpu_planner, world_sent):
+    cpu_planner.update_world([_box("table")])
+    capacity = cpu_planner.collision_cache_obb
+    cpu_planner.update_scene(
+        [_box(f"box{i}") for i in range(capacity - 2)], replace=True
+    )
+    cpu_planner.add_obstacles([_box("mug")])
+    assert len(world_sent[-1]) == capacity
+    before = cpu_planner.world_boxes
+    with pytest.raises(ValueError, match="collision_cache_obb"):
+        cpu_planner.update_world([_box(f"prop{i}") for i in range(capacity + 1)])
+    assert cpu_planner.world_boxes == before and len(world_sent) == 3
+    cpu_planner.update_scene([_box("box0", x=0.7), _box("mug", x=0.8)])
+    assert len(world_sent[-1]) == capacity
+    cpu_planner.update_world([_box("box0")])
+    assert world_sent[-1] == {"obj_box0"}
+    for name in ("box0", "mug", "obj_box0"):
+        with pytest.raises(ValueError, match=f"not an added box.*{name}"):
+            cpu_planner.update_scene(remove=[name])
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_backend_write_failure_restores_world_or_blocks_planning(
+    cpu_planner, world_sent, rollback_fails
+):
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.update_scene([_box("door")], replace=True)
+    before = cpu_planner.world_boxes
+    held = world_sent[-1]
+    original_write = cpu_planner._motion_gen.update_world
+
+    def write_then_fail(world):
+        nonlocal held
+        proposed = set(world.cuboid)
+        if "new_door" in proposed:
+            held = proposed
+            raise RuntimeError("injected after writing")
+        if rollback_fails:
+            raise RuntimeError("injected before restoring")
+        held = proposed
+        original_write(world)
+
+    cpu_planner._motion_gen.update_world = write_then_fail
+    with pytest.raises(RuntimeError, match="injected after writing|restore"):
+        cpu_planner.update_scene([_box("new_door")], replace=True)
+    assert cpu_planner.world_boxes == before
+    if rollback_fails:
+        assert held == {"obj_table", "new_door"}
+        with pytest.raises(RuntimeError, match="collision world unavailable"):
+            cpu_planner.update_scene()
+        assert held == {"obj_table", "new_door"}
+        q = cpu_planner.retract_pose
+        for result in (
+            cpu_planner.plan_to_joints(q, q),
+            cpu_planner.plan_to_pose([0, 0, 0], [0, 0, 0, 1], q),
+            cpu_planner.blend_legs([], []),
+        ):
+            assert not result.success and result.status == "WORLD_UNAVAILABLE"
+        assert cpu_planner.check_state_valid(q) == (
+            False,
+            "collision world unavailable after a backend write failure",
+        )
+        cpu_planner._motion_gen.update_world = original_write
+        cpu_planner.reset()
+        assert cpu_planner.update_scene() is None
+        assert cpu_planner.blend_legs([], []).status == "BAD_LEG"
+    else:
+        assert held == {"obj_table", "door"}
+        cpu_planner.update_scene(remove=["door"])
+        assert world_sent[-1] == {"obj_table"}
+
+
+def test_update_scene_preserves_exclusions_and_reserves_prop_names(
+    cpu_planner, world_sent
+):
+    cpu_planner.update_world([_box("table"), _box("mug")], ignore=["mug"])
+    cpu_planner.update_scene([_box("door")], replace=True)
+    assert world_sent[-1] == {"obj_table", "door"}
+    with pytest.raises(ValueError, match="excluded names.*obj_mug"):
+        cpu_planner.update_scene([_box("obj_mug")], replace=True)
+    assert len(world_sent) == 2
+
+
+def test_excluded_layer_reserves_only_the_effective_copy(
+    cpu_planner, world_sent, tmp_path
+):
+    path = tmp_path / "person.yaml"
+    configured_box = Obstacle(_box("original"))
+    cpu_planner._layers = [Layer("person", True, [configured_box], path)]
+    later_copy = Layer("person", True, [Obstacle(_box("new"))], path)
+    base = Scene("arm_mount", [Obstacle(_box("table"))], [], layers=[later_copy])
+
+    cpu_planner.update_world(base, ignore=["person"])
+    cpu_planner.update_scene([_box("person/new")], replace=True)
+    assert world_sent[-1] == {"table", "person/new"}
+    with pytest.raises(ValueError, match="excluded names.*person/original"):
+        cpu_planner.update_scene([_box("person/original")], replace=True)
+    assert len(world_sent) == 2
+
+
+def test_reset_clears_the_pool_at_capacity(cpu_planner, world_sent):
+    boot, _ = cpu_planner._compose(cpu_planner.scene, allow_empty=True)
+    assert len(boot) > 1
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.update_scene(
+        [_box(f"box{i}") for i in range(cpu_planner.collision_cache_obb - 1)],
+        replace=True,
+    )
+    assert len(world_sent[-1]) == cpu_planner.collision_cache_obb
+    cpu_planner.reset()
+    assert world_sent[-1] == set(boot)
+    with pytest.raises(ValueError, match="not an added box"):
+        cpu_planner.update_scene(remove=["box0"])
+
+
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"boxes": [_box("ghost")]}, "not an added box"),
+        ({"remove": ["door", "obj_table"]}, "not an added box.*table"),
+        ({"boxes": [_box("obj_table")]}, "not an added box.*table"),
+        ({"boxes": [_box("obj_table")], "replace": True}, "two collision boxes"),
+        ({"boxes": [_box("door")], "remove": ["door"]}, "more than once"),
+        ({"boxes": [_box("door"), _box("door")], "replace": True}, "more than once"),
+        ({"remove": ["door"], "replace": True}, "requires replace=False"),
+        ({"boxes": [dict(_box("door"), dims=[0, 1, 1])]}, "dims"),
+        (
+            {"boxes": [_box(f"box{i}") for i in range(60)], "replace": True},
+            "collision_cache_obb",
+        ),
+    ],
+)
+def test_invalid_scene_edit_leaves_world_and_pool_intact(
+    cpu_planner, world_sent, kwargs, error
+):
+    cpu_planner.update_world([_box("table")])
+    cpu_planner.update_scene([_box("door")], replace=True)
+    before = cpu_planner.world_boxes
+    with pytest.raises(ValueError, match=error):
+        cpu_planner.update_scene(**kwargs)
+    assert len(world_sent) == 2 and cpu_planner.world_boxes == before
+    cpu_planner.update_scene(remove=["door"])
+    assert world_sent[-1] == {"obj_table"}
+
+
+def _chair(monkeypatch, urdf_level, layers=True):
+    monkeypatch.setattr(CuRoboPlanner, "_init_curobo", lambda self, warmup: None)
+    cfg, cfg_dir = load_planner_config(str(DATA / "mebot" / "planner.yaml"))
+    cfg["world"] = "example:world_empty.yaml"
+    if not layers:
+        cfg["layers"] = []
+    chair = CuRoboPlanner(cfg, cfg_dir, urdf_path=urdf_level)
+    chair._fixed_spheres = np.empty((0, 4))
+    chair._world_cuboids, chair._world_sources = chair._compose(
+        chair.scene, allow_empty=True
+    )
+    return chair, _stub_world(chair, monkeypatch)
+
+
+def test_scene_edit_preserves_layers_and_refuses_their_box_names(
+    monkeypatch, urdf_level
+):
+    chair, sent = _chair(monkeypatch, urdf_level)
+    layers = {b["name"] for b in chair.world_boxes}
+    layer_box = next(iter(layers))
+    with pytest.raises(ValueError, match="two collision boxes"):
+        chair.update_scene([_box(layer_box)], replace=True)
+    with pytest.raises(ValueError, match="not an added box"):
+        chair.update_scene(remove=[layer_box])
+    assert not sent
+    chair.update_scene([_box("door")], replace=True)
+    assert sent[-1] == layers | {"door"}
+    chair.reset()
+    assert sent[-1] == layers
+
+
+def test_dropping_last_box_clears_cache_and_roadmap(monkeypatch, urdf_level):
+    chair, sent = _chair(monkeypatch, urdf_level, layers=False)
+    cleared = []
+    chair._motion_gen.clear_world_cache = lambda: cleared.append("cache")
+    chair._motion_gen.reset = lambda reset_seed: cleared.append(("roadmap", reset_seed))
+    chair.update_scene([_box("door")], replace=True)
+    assert sent == [{"door"}] and not cleared
+    chair.update_scene(replace=True)
+    assert len(sent) == 1 and cleared == ["cache", ("roadmap", False)]
+    assert chair.world_boxes == []
 
 
 @pytest.fixture
@@ -635,3 +985,354 @@ def test_a_robot_dir_never_borrows_data_from_the_cwd(
     (cwd / "pushed.yaml").write_text("base_frame: arm_mount\nobstacles: []\n")
     with pytest.raises(FileNotFoundError, match="pushed.yaml"):
         cpu_planner.update_world("pushed.yaml")
+
+
+# ---------------------------------------------------- preferred joints (#81)
+def test_preferred_takes_the_winding_nearest_the_start(cpu_planner):
+    # gen_1_5, 2026-12-02: the arm at arm_joint_3 = -178.5 deg, home's +179
+    # preferred. Unwound, IK was asked for a configuration a full turn away
+    # and every plan failed (DT_EXCEPTION).
+    d = np.radians
+    start = d([49.7, 14.4, -178.5, -116.6, -117.3, -88.1, 144.1])
+    home = d([27.0, -114.9, 179.0, -125.2, 3.5, -67.6, -16.7])
+    q = cpu_planner._preferred_near(home, start)
+    assert q[2] == pytest.approx(d(-181.0))  # the same angle, the start's winding
+    # every other joint is already nearest the start, and stays put
+    assert np.delete(q, 2) == pytest.approx(np.delete(home, 2))
+    # a value given a turn away comes back too: only the angle matters
+    far = home.copy()
+    far[0] += 2 * np.pi
+    assert cpu_planner._preferred_near(far, start)[0] == pytest.approx(home[0])
+
+
+def test_preferred_is_clamped_into_the_planning_limits(cpu_planner):
+    lo, hi = cpu_planner.joint_limits()["position"]
+    m = cpu_planner.joint_limit_margin_rad
+    start = list(cpu_planner.retract_pose)
+    pref = list(start)
+    pref[1] = hi[1] + 0.3  # arm_joint_2 has limits: clamped, not wound
+    pref[6] = hi[6] + 0.3  # continuous, past the limit: wound back near the start
+    q = cpu_planner._preferred_near(pref, start)
+    assert q[1] == pytest.approx(hi[1] - m)
+    assert q[6] == pytest.approx(pref[6] - 2 * np.pi)
+    # the turn nearest the start is past the limit (inside the margin, or
+    # beyond): the next turn in is the same angle, exactly, where clamping
+    # would land up to half a turn off
+    pref[6] = start[6] = hi[6] - 0.05
+    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(
+        pref[6] - 2 * np.pi
+    )
+    start[6], pref[6] = 6.0, 2.7  # nearest the start: 8.98, past the limit
+    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(2.7)
+    start[6], pref[6] = -6.0, -2.7
+    assert cpu_planner._preferred_near(pref, start)[6] == pytest.approx(-2.7)
+
+
+def test_distance_to_preferred_compares_continuous_joints_mod_2pi(cpu_planner):
+    d = np.radians
+    pref = d([27.0, -114.9, 179.0, -125.2, 3.5, -67.6, -16.7])
+    end = pref + d([1.0, -2.0, -360.0, 0.0, 0.0, 0.5, 0.0])  # j3 at -181 deg
+    assert cpu_planner._wound_distance(end, pref) == pytest.approx(d(2.0))
+    end[1] = pref[1] + 2 * np.pi  # a limited joint has no other winding
+    assert cpu_planner._wound_distance(end, pref) == pytest.approx(2 * np.pi)
+
+
+@pytest.mark.parametrize(
+    "pref, why",
+    [([0.0] * 6, "6 values for 7 joints"), ([float("nan")] + [0.0] * 6, "non-finite")],
+)
+def test_a_bad_preferred_is_refused_before_curobo(cpu_planner, pref, why):
+    # cpu_planner has no cuRobo: reaching it would raise, not refuse
+    res = cpu_planner.plan_to_pose(
+        [0.4, 0.0, 0.3], [0, 0, 0, 1], cpu_planner.retract_pose, preferred=pref
+    )
+    assert not res.success and res.status == "BAD_PREFERRED"
+    assert why in res.error
+
+
+# ------------------------------------------- held preset (GoToPreset HOLD_LEVEL)
+@pytest.fixture
+def held(cpu_planner, monkeypatch):
+    """cpu_planner with a stub IK and plan_to_pose: `held.ik` returns the
+    configurations (controller order) put in held.answers, all successful;
+    every solve_single and plan_to_pose call is recorded."""
+    math_mod = types.ModuleType("curobo.types.math")
+    math_mod.Pose = lambda position, quaternion: types.SimpleNamespace(
+        position=position, quaternion=quaternion
+    )
+    for name in ("curobo", "curobo.types"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "curobo.types.math", math_mod)
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    monkeypatch.setattr(p, "_tensor", lambda data: np.asarray(data, dtype=float))
+    # a sideways tool (approach along +x), wherever the arm is
+    monkeypatch.setattr(
+        p,
+        "fk",
+        lambda q, quat_order="xyzw": (
+            [0.4, 0.0, 0.3],
+            [0.0, 0.7071068, 0.0, 0.7071068]
+            if quat_order == "xyzw"
+            else [0.7071068, 0.0, 0.7071068, 0.0],
+        ),
+    )
+    rec = types.SimpleNamespace(answers=[], ik=[], plans=[], events=[])
+
+    def solve_single(goal, **kw):
+        rec.ik.append(kw)
+        rec.events.append("ik")
+        k = kw["return_seeds"]
+        sols = np.zeros((k, 7))
+        ok = np.zeros(k, dtype=bool)
+        for i, q in enumerate(rec.answers[:k]):
+            sols[i], ok[i] = q, True
+        return types.SimpleNamespace(solution=_T(sols[None]), success=_T(ok[None]))
+
+    p._motion_gen = types.SimpleNamespace(
+        ik_solver=types.SimpleNamespace(solve_single=solve_single),
+        reset=lambda reset_seed: rec.events.append(("reset", reset_seed)),
+    )
+
+    def plan_to_pose(*a, **kw):
+        rec.plans.append((a, kw))
+        start = a[2] if len(a) > 2 else kw["start"]
+        end = np.asarray(kw.get("preferred", start), dtype=float)
+        traj = types.SimpleNamespace(positions=np.stack([start, end]))
+        from rammp_curobo.types import PlanResult
+
+        return PlanResult(
+            success=True,
+            joint_traj=traj,
+            timing=0.1,
+            error=None,
+            final_joints=end,
+            preferred_mismatch_rad=0.0,
+        )
+
+    monkeypatch.setattr(p, "plan_to_pose", plan_to_pose)
+    rec.planner = p
+    return rec
+
+
+def test_hold_none_takes_todays_path(held, monkeypatch):
+    p = held.planner
+
+    def held_path(*a):
+        raise AssertionError("_plan_held_preset called")
+
+    monkeypatch.setattr(p, "_plan_held_preset", held_path)
+    preset, start = list(p.retract_pose), list(p.retract_pose)
+    start[0] += 0.5
+    for kw in ({}, {"hold": None}, {"hold": 0}):
+        p.plan_to_joints(preset, start, method="fk_pose", **kw)
+    # the same plan_to_pose call each time: today's FK-pose path, no hold
+    assert len(held.plans) == 3
+    assert held.plans[0][1] == {
+        "start": start,
+        "quat_order": "wxyz",
+        "apply_tool_correction": False,
+    }
+    assert held.plans[1] == held.plans[0] and held.plans[2] == held.plans[0]
+    assert not held.ik
+
+
+@pytest.mark.parametrize("hold", [2, 9])
+def test_other_holds_are_refused(held, hold):
+    p = held.planner
+    res = p.plan_to_joints(p.retract_pose, p.retract_pose, hold=hold)
+    assert not res.success and res.status == "BAD_CONSTRAINT"
+    assert str(hold) in res.error
+    assert not held.ik and not held.plans
+
+
+def test_no_ik_answer_fails_ik_fail(held):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    res = p.plan_to_joints(p.retract_pose, p.retract_pose, hold=HOLD_LEVEL)
+    assert not res.success and res.status == "IK_FAIL"
+    assert "tilt" in res.error
+    assert len(held.ik) == 1 and not held.plans
+
+
+def test_shape_guard_refuses_past_the_limit(held):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    assert p.max_preset_shape_deg == 20.0
+    answer = list(p.retract_pose)
+    answer[1] += math.radians(25.0)
+    held.answers = [answer]
+    res = p.plan_to_joints(p.retract_pose, p.retract_pose, hold=HOLD_LEVEL)
+    assert not res.success and res.status == "PRESET_SHAPE"
+    assert "25" in res.error and "20" in res.error
+    assert not held.plans
+
+
+@pytest.mark.parametrize(
+    "reseed, events", [(True, [("reset", True), "ik"]), (False, ["ik"])]
+)
+def test_held_ik_is_reseeded_like_every_plan(held, reseed, events):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    p.reseed_each_plan = reseed
+    p.plan_to_joints(p.retract_pose, p.retract_pose, hold=HOLD_LEVEL)
+    # the reset comes before the IK call, so its answers do not depend on the last plan
+    assert held.events == events
+
+
+@pytest.mark.parametrize("seeds, k", [(None, 32), (512, 128), (16, 16)])
+def test_k_is_capped_at_the_ik_seed_count(held, seeds, k):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    p.num_ik_seeds = seeds
+    p.plan_to_joints(p.retract_pose, p.retract_pose, hold=HOLD_LEVEL)
+    assert held.ik[0]["return_seeds"] == k
+
+
+def test_held_preset_plans_held_to_the_answer_nearest_the_preset(held):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    preset = list(p.retract_pose)
+    far, near = list(preset), list(preset)
+    far[1] += math.radians(10.0)
+    near[1] += math.radians(3.0)
+    near[4] += math.radians(90.0)  # the wrist rolled to fit
+    held.answers = [far, near]
+    start = list(preset)
+    start[0] += 0.5
+    res = p.plan_to_joints(preset, start, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    ((a, kw),) = held.plans
+    assert a[0] == [0.4, 0.0, 0.3] and a[2] == start
+    assert kw["apply_tool_correction"] is False
+    assert kw["constraint"].hold == HOLD_LEVEL
+    assert kw["preferred"] == pytest.approx(near) and kw["preferred_exact"] is True
+    # IK was asked from the preset: its null-space target and seed
+    ik = held.ik[0]
+    assert ik["retract_config"] == pytest.approx(np.array([preset]))
+    assert ik["seed_config"] == pytest.approx(np.array([[preset]]))
+    assert res.goal_mismatch_rad == pytest.approx(0.0)
+    assert res.preferred_mismatch_rad is None and res.error is None
+    assert "3.0 deg" in res.note and "90.0 deg" in res.note
+
+
+def test_shape_guard_checks_where_the_plan_ends(held, monkeypatch):
+    from rammp_curobo.constraints import HOLD_LEVEL
+    from rammp_curobo.types import PlanResult
+
+    p = held.planner
+    preset = list(p.retract_pose)
+    answer, end = list(preset), list(preset)
+    answer[1] += math.radians(19.9)  # passes the goal guard
+    end[1] += math.radians(20.2)  # but the plan ends past the limit
+    held.answers = [answer]
+    traj = types.SimpleNamespace(positions=np.stack([preset, end]))
+    monkeypatch.setattr(
+        p,
+        "plan_to_pose",
+        lambda *a, **kw: PlanResult(
+            success=True,
+            joint_traj=traj,
+            timing=0.1,
+            error=None,
+            final_joints=np.asarray(end),
+            preferred_mismatch_rad=0.0,
+        ),
+    )
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert not res.success and res.status == "PRESET_SHAPE"
+    assert "ends 20.2 deg" in res.error
+
+
+@pytest.mark.parametrize("exact, zeroed", [(True, True), (False, False)])
+@pytest.mark.parametrize("raises", [False, True])
+def test_an_exact_ik_override_clears_lbfgs_best_q(
+    cpu_planner, monkeypatch, exact, zeroed, raises
+):
+    # cuRobo 0.7.8 keeps best_q across solves; an exact plan must leave none
+    # of its all-seeds-equal answer behind, even when planning raises
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    monkeypatch.setattr(p, "_tensor", lambda data: np.asarray(data, dtype=float))
+    p._torch = types.SimpleNamespace(cat=np.concatenate)
+    best_q = types.SimpleNamespace(zeroed=False)
+    best_q.zero_ = lambda: setattr(best_q, "zeroed", True)
+    mg = types.SimpleNamespace(
+        _dof=7,
+        ik_solver=types.SimpleNamespace(
+            solver=types.SimpleNamespace(
+                optimizers=[types.SimpleNamespace(best_q=best_q), object()]
+            )
+        ),
+    )
+    p._motion_gen = mg
+    with contextlib.suppress(RuntimeError):
+        with p._ik_toward(p.retract_pose, exact=exact):
+            assert hasattr(mg, "_solve_ik_from_solve_state")
+            if raises:
+                raise RuntimeError("plan_single raised")
+    assert not hasattr(mg, "_solve_ik_from_solve_state")
+    assert best_q.zeroed is zeroed
+
+
+def test_held_preset_measures_the_chain_joints_under_a_reordered_config(held):
+    # joint_names may reorder the joints; "joints 1-4" are still the chain's
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    names = list(p.joint_names)
+    names[0], names[4] = names[4], names[0]  # both continuous on the Gen3
+    p.joint_names = names
+    preset = list(p.retract_pose)
+    preset_c = p._to_curobo_order(preset)
+    j1 = names.index(p._curobo_joint_names[0])  # arm_joint_1 in controller order
+
+    far = list(preset_c)
+    far[0] += math.radians(25.0)  # IK answers come back in cuRobo order
+    held.answers = [far]
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert not res.success and res.status == "PRESET_SHAPE"
+    assert "25.0 deg" in res.error
+
+    near = list(preset_c)
+    near[0] += math.radians(3.0)
+    held.answers = [near]
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    want = list(preset)
+    want[j1] += math.radians(3.0)
+    assert held.plans[-1][1]["preferred"] == pytest.approx(want)
+    assert "arm (joints 1-4) 3.0 deg" in res.note
+
+
+def test_held_goal_mismatch_is_the_end_to_the_chosen_goal(held, monkeypatch):
+    from rammp_curobo.constraints import HOLD_LEVEL
+    from rammp_curobo.types import PlanResult
+
+    p = held.planner
+    preset = list(p.retract_pose)
+    answer = list(preset)
+    answer[4] += math.radians(90.0)  # wrist rolled: far from target_joints
+    held.answers = [answer]
+    traj = types.SimpleNamespace(positions=np.stack([preset, answer]))
+    monkeypatch.setattr(
+        p,
+        "plan_to_pose",
+        lambda *a, **kw: PlanResult(
+            success=True,
+            joint_traj=traj,
+            timing=0.1,
+            error=None,
+            final_joints=np.asarray(answer),
+            preferred_mismatch_rad=0.01,  # plan_to_pose's gap to `preferred`
+        ),
+    )
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    assert res.goal_mismatch_rad == pytest.approx(0.01)
+    assert res.preferred_mismatch_rad is None

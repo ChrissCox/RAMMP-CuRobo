@@ -8,6 +8,8 @@ Actions (node name rammp_curobo):
     /rammp_curobo/blend               rammp_curobo_interfaces/Blend
 Services:
     /rammp_curobo/set_world           rammp_curobo_interfaces/srv/SetWorld
+    /rammp_curobo/add_obstacles       rammp_arm_interfaces/srv/AddObstacles
+    /rammp_curobo/update_scene        rammp_curobo_interfaces/srv/UpdateScene
 Subscriptions:
     /reset                            std_msgs/Empty — back to the world
                                       loaded at boot, layers included
@@ -31,6 +33,7 @@ model is read once; a different one published later is reported as an
 ERROR, every time, and never used — restart the planner to take it.
 """
 
+import json
 import logging
 import math
 import tempfile
@@ -50,9 +53,14 @@ from rammp_curobo import PoseConstraint, ViaPoint
 from rammp_curobo.config import is_example, load_planner_config, resolve_config
 from rammp_curobo.contract import check_robot_dir
 from rammp_curobo.urdf_model import write_urdf
+from rammp_arm_interfaces.srv import AddObstacles
 from rammp_curobo_interfaces.action import Blend, PlanToJoints, PlanToPose
-from rammp_curobo_interfaces.srv import SetWorld
-from rammp_curobo_ros.conversions import trajectory_from_msg, trajectory_to_msg
+from rammp_curobo_interfaces.srv import SetWorld, UpdateScene
+from rammp_curobo_ros.conversions import (
+    obstacles_from_msg,
+    trajectory_from_msg,
+    trajectory_to_msg,
+)
 
 
 def check_start_joints(start_joints, joint_names):
@@ -84,11 +92,41 @@ def check_start_joints(start_joints, joint_names):
     return None
 
 
+def check_preferred_joints(preferred_joints, joint_names):
+    """Why this preferred configuration is unusable, or None if it is fine.
+
+    OPTIONAL, unlike start_joints: empty means no preference (an older
+    client's goal reads as empty). Anything else must be a full, finite
+    configuration in the planner's joint order.
+    """
+    if not len(preferred_joints):
+        return None
+    if len(preferred_joints) != len(joint_names):
+        return "preferred_joints has %d values, expected 0 or %d (%s)" % (
+            len(preferred_joints),
+            len(joint_names),
+            ", ".join(joint_names),
+        )
+    if not all(math.isfinite(float(v)) for v in preferred_joints):
+        return "preferred_joints contains a non-finite value"
+    return None
+
+
 ROBOT_DESCRIPTION_TOPIC = "/arm/robot_description"
 # No `config` = the example robot shipped in the image, planned standalone.
 EXAMPLE_CONFIG = "example:gen3.yaml"
 EXAMPLE_URDF = "example:arm_level.urdf"
 EXAMPLE_MARKER = "(example robot)"
+
+# How long an action server keeps a finished goal for a client that has not
+# asked for its result yet. rclpy's default is 900 s, and every request then
+# slows with the goals served in the last 15 minutes (#78: about 1 ms per 100
+# on a desktop; an Orin blend check went 34 -> 219 ms after 60 fridge opens).
+# A client asks for the result when its goal is accepted, so the request is
+# waiting when the plan ends and no result is fetched late; 10 s covers a
+# client that asks after the fact, and holds a burst of 50 goals a second to
+# 500 kept goals.
+RESULT_TIMEOUT_S = 10
 # What robot_state_publisher latches with: a later subscriber still gets it.
 MODEL_QOS = QoSProfile(
     depth=1,
@@ -226,6 +264,10 @@ class RammpCuroboNode(Node):
                 "pass config:=/config/robot/curobo/planner.yaml. ==="
             )
         self.world = self.declare_parameter("world", "").value
+        # A JSONL file to append every plan_to_pose / plan_to_joints request
+        # and its result to (start, goal, the box world cuRobo was given, the
+        # trajectory): the replay input of bench/sweep_bench.py. "" = off.
+        self.plan_log = self.declare_parameter("plan_log", "").value
         # dynamic_typing: `-p robot_description_timeout_s:=3` is an INTEGER,
         # which a DOUBLE-typed declaration refuses with a traceback.
         timeout = self.declare_parameter(
@@ -310,6 +352,16 @@ class RammpCuroboNode(Node):
         # The core library's INFO logs do not reach the ROS logger, and this
         # line is the operator's proof of which layers are in the world.
         self.get_logger().info("Collision world: %s" % self.planner.world_summary())
+        if self.plan_log:
+            self._log_plan(
+                {
+                    "header": True,
+                    "config": self.config,
+                    "urdf": xml,
+                    "joint_names": self.planner.joint_names,
+                }
+            )
+            self.get_logger().info("logging every plan to %s" % self.plan_log)
         self._model_sub = self._watch_model(model)
 
         ActionServer(
@@ -318,6 +370,7 @@ class RammpCuroboNode(Node):
             "~/plan_to_pose",
             self._plan_to_pose_cb,
             callback_group=self._cb,
+            result_timeout=RESULT_TIMEOUT_S,
         )
         ActionServer(
             self,
@@ -325,6 +378,7 @@ class RammpCuroboNode(Node):
             "~/plan_to_joints",
             self._plan_to_joints_cb,
             callback_group=self._cb,
+            result_timeout=RESULT_TIMEOUT_S,
         )
         ActionServer(
             self,
@@ -332,9 +386,22 @@ class RammpCuroboNode(Node):
             "~/blend",
             self._blend_cb,
             callback_group=self._cb,
+            result_timeout=RESULT_TIMEOUT_S,
         )
         self.create_service(
             SetWorld, "~/set_world", self._set_world_cb, callback_group=self._cb
+        )
+        self.create_service(
+            AddObstacles,
+            "~/add_obstacles",
+            self._add_obstacles_cb,
+            callback_group=self._cb,
+        )
+        self.create_service(
+            UpdateScene,
+            "~/update_scene",
+            self._update_scene_cb,
+            callback_group=self._cb,
         )
         # The ROS-wide reset convention: a global topic, not ~/reset.
         self.create_subscription(
@@ -452,11 +519,29 @@ class RammpCuroboNode(Node):
             result.message = self._tag("invalid constraint: %s" % why)
             goal_handle.abort()
             return result
+        preferred = list(goal_handle.request.preferred_joints)
+        why = check_preferred_joints(preferred, self.planner.joint_names)
+        if why is not None:
+            result.success = False
+            result.message = self._tag(why)
+            goal_handle.abort()
+            return result
+        preferred = [float(v) for v in preferred] or None
+        goal = {
+            "position": pos,
+            "quat_xyzw": quat,
+            # replay plans without them: it skips a request that had either
+            "constraint": constraint is not None and constraint.is_active(),
+            "via": via is not None and via.is_active(),
+        }
+        if preferred is not None:
+            goal["preferred_joints"] = preferred
         res = self._plan(
             lambda q: self.planner.plan_to_pose(
-                pos, quat, start=q, constraint=constraint, via=via
+                pos, quat, start=q, constraint=constraint, via=via, preferred=preferred
             ),
             goal_handle.request.start_joints,
+            log=("pose", goal),
         )
         return self._finish_plan(goal_handle, result, res)
 
@@ -471,9 +556,25 @@ class RammpCuroboNode(Node):
             )
             goal_handle.abort()
             return result
+        # PlanToJoints has no HOLD_FIXED, so the pose _HOLD_MODES do not apply
+        hold = int(goal_handle.request.hold)
+        if hold not in (PlanToJoints.Goal.HOLD_NONE, PlanToJoints.Goal.HOLD_LEVEL):
+            result.success = False
+            result.message = self._tag(
+                "invalid constraint: unknown hold mode %d for a joint goal" % hold
+            )
+            goal_handle.abort()
+            return result
+        if hold == PlanToJoints.Goal.HOLD_NONE:
+            plan = lambda q: self.planner.plan_to_joints(target, start=q)  # noqa: E731
+        else:
+            plan = lambda q: self.planner.plan_to_joints(  # noqa: E731
+                target, start=q, hold=hold
+            )
         res = self._plan(
-            lambda q: self.planner.plan_to_joints(target, start=q),
+            plan,
             goal_handle.request.start_joints,
+            log=("joints", {"joints": target, "hold": hold}),
         )
         out = self._finish_plan(goal_handle, result, res)
         # _plan returns None (busy) or a string (bad start) as sentinels —
@@ -506,11 +607,13 @@ class RammpCuroboNode(Node):
             out.corner_m = [float(c) for c in res.corners_m]
         return out
 
-    def _plan(self, plan_fn, start_joints):
+    def _plan(self, plan_fn, start_joints, log=None):
         """One library planning call from the caller-supplied start state.
 
         Returns the PlanResult, None if another plan is in flight, or a
-        string explaining why start_joints was unusable.
+        string explaining why start_joints was unusable. `log` = (kind,
+        goal) puts the plan on plan_log, still under the lock, so a world
+        pushed meanwhile is not the one logged.
         """
         why = check_start_joints(start_joints, self.planner.joint_names)
         if why is not None:
@@ -519,9 +622,44 @@ class RammpCuroboNode(Node):
             return None
         try:
             self.get_logger().info("Planning...")
-            return plan_fn([float(v) for v in start_joints])
+            start = [float(v) for v in start_joints]
+            res = plan_fn(start)
+            if log is not None:
+                self._log_result(*log, start, res)
+            return res
         finally:
             self._plan_lock.release()
+
+    def _log_result(self, kind, goal, start, res):
+        """One plan_log line. Nothing here may fail the plan it records."""
+        if not self.plan_log:
+            return
+        try:
+            rec = {
+                "t": time.time(),
+                "kind": kind,
+                "start": start,
+                "goal": goal,
+                "world": self.planner.world_boxes,
+                "success": bool(res.success),
+                "status": str(res.status),
+                "time_s": float(res.timing),
+            }
+            if res.success:
+                rec["positions"] = res.joint_traj.positions.tolist()
+                rec["dt"] = float(res.joint_traj.dt)
+        except Exception as exc:  # a log line is never worth a plan
+            self.get_logger().warning("plan_log: not logged: %r" % exc)
+            return
+        self._log_plan(rec)
+
+    def _log_plan(self, rec):
+        # never let the log break planning
+        try:
+            with open(self.plan_log, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+        except (OSError, TypeError, ValueError) as exc:
+            self.get_logger().warning("plan_log %s: %s" % (self.plan_log, exc))
 
     def _finish_plan(self, goal_handle, result, res, speed="at full speed"):
         if res is None:
@@ -543,6 +681,12 @@ class RammpCuroboNode(Node):
                 res.joint_traj.duration,
                 speed,
             )
+            if getattr(res, "preferred_mismatch_rad", None) is not None:
+                result.message += ", ending %.1f deg from preferred_joints" % (
+                    math.degrees(res.preferred_mismatch_rad)
+                )
+            if getattr(res, "note", None):
+                result.message += ", " + res.note
             if res.error:
                 result.message += " — warning: " + res.error
             result.message = self._tag(result.message)
@@ -585,17 +729,69 @@ class RammpCuroboNode(Node):
                 response.message = self._tag(str(exc))
         return response
 
+    def _add_obstacles_cb(self, request, response):
+        with self._plan_lock:
+            try:
+                if request.frame_id != self.planner.base_frame:
+                    raise ValueError(
+                        "frame_id is %r, expected %r (the planning frame)"
+                        % (request.frame_id, self.planner.base_frame)
+                    )
+                self.planner.add_obstacles(obstacles_from_msg(request.boxes))
+                response.success = True
+                response.message = self._tag(
+                    "added %d boxes (%s)"
+                    % (len(request.boxes), self.planner.world_summary())
+                )
+            except Exception as exc:
+                response.success = False
+                response.message = self._tag(str(exc))
+        return response
+
+    def _update_scene_cb(self, request, response):
+        # Edit the added boxes under the same lock as planning.
+        with self._plan_lock:
+            try:
+                if request.frame_id != self.planner.base_frame:
+                    raise ValueError(
+                        "frame_id is %r, expected %r (the planning frame)"
+                        % (request.frame_id, self.planner.base_frame)
+                    )
+                self.planner.update_scene(
+                    obstacles_from_msg(request.boxes),
+                    remove=list(request.remove),
+                    replace=request.replace,
+                )
+            except Exception as exc:
+                response.success = False
+                response.message = self._tag(str(exc))
+                return response
+            response.success = True
+            response.world_boxes = len(self.planner.world_boxes)
+            response.world_capacity = self.planner.collision_cache_obb
+            response.message = self._tag(
+                "%s (%d of %d)"
+                % (
+                    self.planner.world_summary(),
+                    response.world_boxes,
+                    response.world_capacity,
+                )
+            )
+        return response
+
     def _reset_cb(self, _msg):
         # Waits out an in-flight plan rather than resetting under it.
         with self._plan_lock:
             try:
                 self.planner.reset()
             except Exception as exc:
-                self.get_logger().error("Reset failed — %s" % exc)
+                self.get_logger().error(
+                    "Boot collision world install failed — %s" % exc
+                )
                 return
-        self.get_logger().info(
-            "Planner reset — collision world: %s" % self.planner.world_summary()
-        )
+            self.get_logger().info(
+                "Boot collision world installed — %s" % self.planner.world_summary()
+            )
 
 
 def main(args=None):

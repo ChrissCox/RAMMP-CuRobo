@@ -174,6 +174,55 @@ def test_check_state_valid(planner):
     assert not ok
 
 
+def test_an_added_box_collides_in_curobo_and_reset_removes_it(planner):
+    q = planner.retract_pose
+    assert planner.check_state_valid(q)[0]
+    booted = planner.world_boxes
+    pos, _ = planner.fk(q)  # around the tool: the arm reaches into it
+    try:
+        planner.add_obstacles(
+            [{"name": "probe", "position": list(pos), "dims": [0.1, 0.1, 0.1]}]
+        )
+        added = [b for b in planner.world_boxes if b not in booted]
+        assert [(b["name"], b["layer"]) for b in added] == [("probe", "scene")]
+        assert len(planner.world_boxes) == len(booted) + 1
+        _check_read_back(planner)
+        ok, detail = planner.check_state_valid(q)
+        assert not ok and "probe" in detail
+    finally:
+        planner.reset()
+    assert planner.world_boxes == booted
+    assert planner.check_state_valid(q)[0]
+
+
+def test_an_added_box_collides_moves_and_is_cleared_by_reset(planner):
+    q = planner.retract_pose
+    assert planner.check_state_valid(q)[0]
+    booted = planner.world_boxes
+    pos, _ = planner.fk(q)  # around the tool: the arm reaches into it
+    probe = {"name": "probe", "position": list(pos), "dims": [0.1, 0.1, 0.1]}
+    try:
+        planner.update_scene([probe], replace=True)
+        added = [b for b in planner.world_boxes if b not in booted]
+        assert [(b["name"], b["layer"]) for b in added] == [("probe", "scene")]
+        _check_read_back(planner)
+        ok, detail = planner.check_state_valid(q)
+        assert not ok and "probe" in detail
+        # a move is the same box somewhere else: 1 m up, the arm is clear
+        away = dict(probe, position=[pos[0], pos[1], pos[2] + 1.0])
+        planner.update_scene([away])
+        assert len(planner.world_boxes) == len(booted) + 1
+        _check_read_back(planner)
+        assert planner.check_state_valid(q)[0]
+        planner.update_scene([probe])
+        assert not planner.check_state_valid(q)[0]
+    finally:
+        planner.reset()
+    assert planner.world_boxes == booted
+    _check_read_back(planner)
+    assert planner.check_state_valid(q)[0]
+
+
 def test_update_world_guards_and_round_trip(planner, start):
     before = planner.world_boxes
     with pytest.raises(ValueError, match="empty"):
@@ -409,6 +458,280 @@ def test_winding_under_a_hold_is_warned_not_replanned(planner, monkeypatch):
     )
     assert not replans
     assert any("2*pi branch" in w for w in warned), warned
+
+
+# ------------------------------------------------- preferred joints (#81)
+def test_the_ik_method_preferred_shadows_is_still_upstreams():
+    """plan_to_pose(preferred=...) shadows cuRobo's PRIVATE
+    MotionGen._solve_ik_from_solve_state (CuRoboPlanner._ik_toward) with a
+    copy that changes two arguments of its one call. cuRobo 0.8 rewrites it.
+    If this fails, cuRobo changed it, and preferred would silently do
+    nothing or call IK wrongly: re-derive _ik_toward from the new source."""
+    import inspect
+
+    from curobo.wrap.reacher.ik_solver import IKSolver
+    from curobo.wrap.reacher.motion_gen import MotionGen
+
+    method = MotionGen._solve_ik_from_solve_state
+    assert list(inspect.signature(method).parameters) == [
+        "self",
+        "goal_pose",
+        "solve_state",
+        "start_state",
+        "use_nn_seed",
+        "partial_ik_opt",
+        "link_poses",
+    ]
+    body = re.sub(r"\s", "", inspect.getsource(method).split('"""')[2])
+    assert (
+        body
+        == (
+            "newton_iters=None"
+            "ifpartial_ik_opt:newton_iters=self.partial_ik_iters"
+            "ik_result=self.ik_solver.solve_any("
+            "solve_state.solve_type,goal_pose,"
+            "start_state.position.view(-1,self._dof),"  # retract_config
+            "start_state.position.view(-1,1,self._dof),"  # seed_config
+            "solve_state.num_trajopt_seeds,solve_state.num_ik_seeds,"
+            "use_nn_seed,newton_iters,link_poses,)"
+            "returnik_result"
+        )
+    )
+    assert list(inspect.signature(IKSolver.solve_any).parameters) == [
+        "self",
+        "solve_type",
+        "goal_pose",
+        "retract_config",
+        "seed_config",
+        "return_seeds",
+        "num_seeds",
+        "use_nn_seed",
+        "newton_iters",
+        "link_poses",
+    ]
+    # and plan_single's path still calls it
+    assert "self._solve_ik_from_solve_state(" in inspect.getsource(
+        MotionGen._plan_from_solve_state
+    )
+
+
+def _spy_ik(planner, monkeypatch):
+    """Every IKSolver.solve_any call's (retract_config, seed_config, result)."""
+    ik = planner._motion_gen.ik_solver
+    real, calls = ik.solve_any, []
+
+    def spy(*a):
+        res = real(*a)
+        calls.append((a[2].cpu().numpy(), a[3].cpu().numpy(), res))
+        return res
+
+    monkeypatch.setattr(ik, "solve_any", spy)
+    return calls
+
+
+def test_preferred_leads_the_goal_ik_and_the_start_stays_a_seed(planner, monkeypatch):
+    calls = _spy_ik(planner, monkeypatch)
+    start = list(planner.retract_pose)
+    start[0] += 0.5
+    pref = list(planner.retract_pose)
+    pref[2] = pref[2] - 2 * math.pi  # wound back to +pi, nearest the start
+    pos, quat = planner.fk(planner.retract_pose)
+    res = planner.plan_to_pose(pos, quat, start, preferred=pref)
+    assert res.success, res.error
+    retract, seeds, ik = calls[0]
+    want = planner._to_curobo_order(planner.retract_pose)
+    assert retract.shape == (1, 7)
+    assert np.abs(retract[0] - want).max() < 1e-6
+    assert seeds.shape == (1, 2, 7)  # cuRobo pads to num_ik_seeds itself
+    assert np.abs(seeds[0] - [want, planner._to_curobo_order(start)]).max() < 1e-6
+    # the pose is preferred's own, so IK's best solution is preferred itself
+    best = ik.solution.cpu().numpy().reshape(-1, 7)[0]
+    assert np.abs(best - want).max() < math.radians(1)
+    assert "_solve_ik_from_solve_state" not in vars(planner._motion_gen)
+    # without one, cuRobo's own: the start as both
+    calls.clear()
+    assert planner.plan_to_pose(pos, quat, start).success
+    retract, seeds, _ = calls[0]
+    assert np.abs(retract - [planner._to_curobo_order(start)]).max() < 1e-6
+    assert seeds.shape == (1, 1, 7)
+
+
+def test_preferred_exact_seeds_every_ik_seed_from_preferred(planner, monkeypatch):
+    calls = _spy_ik(planner, monkeypatch)
+    ik = planner._motion_gen.ik_solver
+    spied, counts = ik.solve_any, []
+
+    def spy(*a):
+        counts.append(a[5])  # num_ik_seeds
+        return spied(*a)
+
+    monkeypatch.setattr(ik, "solve_any", spy)
+    home = list(planner.retract_pose)
+    start = list(home)
+    start[0] += 0.5  # joint 1; index 1 would collide with the bottle
+    pos, quat = planner.fk(home)
+    res = planner.plan_to_pose(pos, quat, start, preferred=home, preferred_exact=True)
+    assert res.success, res.error
+    _, seeds, _ = calls[0]
+    assert seeds.shape == (1, counts[0], 7)
+    want = planner._to_curobo_order(home)
+    assert np.abs(seeds[0] - want).max() < 1e-6
+    assert res.preferred_mismatch_rad < math.radians(1)
+
+
+def test_preferred_exact_without_preferred_is_refused(planner):
+    pos, quat = planner.fk(planner.retract_pose)
+    res = planner.plan_to_pose(
+        pos, quat, list(planner.retract_pose), preferred_exact=True
+    )
+    assert not res.success
+    assert res.status == "BAD_PREFERRED"
+
+
+def test_preferred_exact_leaves_later_plain_plans_unchanged(planner, monkeypatch):
+    # all-pinned seeds used to leave their solution in the IK optimizer's
+    # best_q, which later plain plans then returned as their IK solution
+    monkeypatch.setattr(planner, "reseed_each_plan", True)
+    home = list(planner.retract_pose)
+    start = list(np.add(home, np.radians([-60, 0, -90, 0, 0, 0, 0])))
+    pos, quat = planner.fk(home)
+    before = planner.plan_to_pose(pos, quat, start)
+    assert planner.plan_to_pose(
+        pos, quat, start, preferred=home, preferred_exact=True
+    ).success
+    after = planner.plan_to_pose(pos, quat, start)
+    assert planner._wound_distance(after.final_joints, before.final_joints) < 1e-3
+
+
+def test_preferred_picks_the_branch_the_plan_ends_on(planner, monkeypatch):
+    # one plan per request, so the baseline's branch is not luck
+    monkeypatch.setattr(planner, "reseed_each_plan", True)
+    home = list(planner.retract_pose)
+    start = list(np.add(home, np.radians([-60, 0, -90, 0, 0, 0, 0])))
+    pos, quat = planner.fk(home)
+    base = planner.plan_to_pose(pos, quat, start)
+    assert base.success, base.error
+    assert base.preferred_mismatch_rad is None
+    # left to itself, IK ends near the start, on another branch than home's
+    assert planner._wound_distance(base.final_joints, home) > math.radians(30)
+    res = planner.plan_to_pose(pos, quat, start, preferred=home)
+    assert res.success, res.error
+    assert res.preferred_mismatch_rad < math.radians(3)
+    assert res.preferred_mismatch_rad == pytest.approx(
+        planner._wound_distance(res.final_joints, home)
+    )
+
+
+def test_an_end_on_the_starts_winding_is_not_replanned_for_preferred(
+    planner, monkeypatch
+):
+    # IK did not honour the preference: the end is on the start's winding,
+    # more than pi from preferred. The branch check is the start's, as
+    # without a preference, so there is nothing to replan or warn about.
+    start = list(planner.retract_pose)
+    pref = list(start)
+    pref[0] = 3.0
+    _inject_wound_plan(planner, monkeypatch, start, 0, start[0] - 1.0)
+    replans = []
+    monkeypatch.setattr(planner, "plan_to_joints", lambda *a, **k: replans.append(a))
+    pos, quat = planner.fk(start)
+    res = planner.plan_to_pose(pos, quat, start, preferred=pref)
+    assert res.success and not replans and res.error is None
+    # measured to the values given, modulo 2*pi: 4 rad apart is 2*pi - 4
+    assert res.preferred_mismatch_rad == pytest.approx(2 * math.pi - 4.0, abs=1e-6)
+
+
+def test_an_end_wound_off_the_start_is_still_replanned(planner, monkeypatch):
+    # #14 still applies with a preferred configuration: an end a turn away
+    # from the start is re-wound, the short way, onto the same configuration
+    start = list(planner.retract_pose)
+    start[2] = -math.pi
+    _inject_wound_plan(planner, monkeypatch, start, 2, math.pi)
+    pos, quat = planner.fk(start)
+    res = planner.plan_to_pose(pos, quat, start, preferred=start)
+    assert res.success, res.error
+    q = res.joint_traj.positions
+    assert np.abs(np.diff(q[:, 2])).sum() < 0.2  # no winding
+    assert res.preferred_mismatch_rad < 0.05
+
+
+def test_the_ik_override_goes_even_when_curobo_raises(planner, monkeypatch):
+    def boom(*a, **k):
+        assert "_solve_ik_from_solve_state" in vars(planner._motion_gen)
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(planner._motion_gen, "plan_single", boom)
+    start = list(planner.retract_pose)
+    pos, quat = planner.fk(start)
+    res = planner.plan_to_pose(pos, quat, start, preferred=start)
+    assert res.status == "EXCEPTION" and "injected" in res.error
+    assert "_solve_ik_from_solve_state" not in vars(planner._motion_gen)
+
+
+# ------------------------------------------- held preset (GoToPreset HOLD_LEVEL)
+def _held_start(planner, offsets_deg):
+    return list(np.add(planner.retract_pose, np.radians(offsets_deg)))
+
+
+# retract with joints 1 and 3 turned: another heading and tilt than the preset's
+_HELD_START = [30, 0, -40, 0, 0, 0, 0]
+
+
+def _arm_deg(planner, q, ref):
+    from rammp_curobo.held_preset import arm_distance_deg
+
+    lo, hi = planner.joint_limits()["position"]
+    return arm_distance_deg(q, ref, hi - lo >= 2 * math.pi)
+
+
+def test_held_preset_keeps_the_tilt_and_the_shape(planner):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    preset = list(planner.retract_pose)
+    start = _held_start(planner, _HELD_START)
+    _, squat = planner.fk(start)
+    res = planner.plan_to_joints(preset, start, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    assert _arm_deg(planner, res.final_joints, preset) < 5.0
+    worst = max(_tilt(planner.fk(q)[1], squat) for q in res.joint_traj.positions)
+    assert worst < planner.constraint_tolerance_rad, "tilt %.2f deg" % math.degrees(
+        worst
+    )
+    assert res.goal_mismatch_rad < math.radians(1)
+    assert res.preferred_mismatch_rad is None
+    assert "deg" in res.note
+
+
+def test_held_preset_from_a_tilted_start_keeps_that_tilt(planner):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    preset = list(planner.retract_pose)
+    base = _held_start(planner, _HELD_START)
+    # joint 6 tips the tool ~20 deg. +20 is refused, rightly: the preset's
+    # tool position is then at best 20.3 deg from its arm shape
+    start = _held_start(planner, np.add(_HELD_START, [0, 0, 0, 0, 0, -20, 0]))
+    _, bquat = planner.fk(base)
+    _, squat = planner.fk(start)
+    assert _tilt(squat, bquat) > math.radians(15)
+    res = planner.plan_to_joints(preset, start, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    _, equat = planner.fk(res.final_joints)
+    assert _tilt(equat, squat) < math.radians(2)  # kept, not levelled
+    assert _tilt(equat, bquat) > math.radians(15)
+
+
+def test_held_preset_twice_in_a_row(planner):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    preset = list(planner.retract_pose)
+    first = planner.plan_to_joints(
+        preset, _held_start(planner, _HELD_START), hold=HOLD_LEVEL
+    )
+    assert first.success, first.error
+    again = planner.plan_to_joints(preset, first.final_joints, hold=HOLD_LEVEL)
+    assert again.success, again.error
+    moved = np.abs(again.joint_traj.positions - first.final_joints).max()
+    assert moved < math.radians(2), "moved %.2f deg" % math.degrees(moved)
 
 
 # ------------------------------------------------------------ obstacle layers
@@ -765,7 +1088,7 @@ def test_chair_config_composes_the_layers_and_warms_up_first(chair_planner):
         assert box["dims"] == pytest.approx([d + pad for d in entry["dims"]])
         assert box["pose"] == pytest.approx(entry["position"] + [1, 0, 0, 0])
     # white-box: with config layers, warm-up runs in the scene's own world,
-    # the floor alone, wherever the retract (cuRobo's IK seed) is. On this
+    # the floor alone, wherever the retract (cuRobo's warm-up start) is. On this
     # chair, the arm beside the seat, it is a valid start
     assert chair_planner._warm_boxes == 1
     assert chair_planner.check_state_valid(chair_planner.retract_pose) == (True, "")
@@ -1410,3 +1733,60 @@ def test_reset_to_an_empty_boot_world_empties_cuRobo(urdf_level, tmp_path):
     assert int(checker._env_n_obbs[0]) == 0
     assert not checker._cube_tensor_list[2][0].any()  # every slot disabled
     assert empty.check_state_valid(empty.retract_pose)[0]
+
+
+def test_dropping_the_only_added_box_of_an_empty_world_empties_cuRobo(
+    urdf_level, tmp_path
+):
+    # as the reset above: cuRobo keeps the old world on an update without boxes
+    cfg = yaml.safe_load(resolve_config("example:gen3.yaml").read_text())
+    cfg["robot"] = "example:" + cfg["robot"]  # the copy sits in tmp_path
+    cfg["world"] = "example:world_empty.yaml"
+    path = tmp_path / "gen3_empty.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    empty = CuRoboPlanner.from_config(str(path), urdf_path=urdf_level)
+    pos, _ = empty.fk(empty.retract_pose)
+    block = {"name": "block", "position": pos, "dims": [0.3, 0.3, 0.3]}
+    empty.update_scene([block], replace=True)
+    assert not empty.check_state_valid(empty.retract_pose)[0]
+    empty.update_scene(replace=True)
+    assert empty.world_boxes == []
+    checker = empty._motion_gen.world_coll_checker
+    assert not checker._cube_tensor_list[2][0].any()  # every slot disabled
+    assert empty.check_state_valid(empty.retract_pose)[0]
+
+
+def test_cuda_linear_algebra_works():
+    # The graph planner's torch.svd. On the Jetson it needs the image's
+    # cuSOLVER 11.7: with JetPack's 11.6 every CUDA linalg op dies at first
+    # use (undefined symbol cusolverDnXsyevBatched_bufferSize).
+    a = torch.randn(7, 7, dtype=torch.float64)
+    u, s, vh = torch.linalg.svd(a.cuda())
+    assert torch.allclose((u * s) @ vh, a.cuda(), atol=1e-9)
+    assert torch.allclose(s.cpu(), torch.linalg.svdvals(a), atol=1e-9)
+    # batched eigh calls cusolverDnXsyevBatched itself, the missing symbol
+    b = torch.randn(4, 7, 7, dtype=torch.float64)
+    sym = b + b.transpose(-1, -2)
+    w, v = torch.linalg.eigh(sym.cuda())
+    assert torch.allclose(w.cpu(), torch.linalg.eigvalsh(sym), atol=1e-9)
+    assert torch.allclose(
+        v @ torch.diag_embed(w) @ v.transpose(-1, -2), sym.cuda(), atol=1e-9
+    )
+
+
+def test_the_graph_planner_warms_up_and_plans(urdf_level, tmp_path):
+    # enable_graph uses the graph from the first attempt, so this plan goes
+    # through it; graph_fallback warms the same path up.
+    cfg = yaml.safe_load(resolve_config("example:gen3.yaml").read_text())
+    cfg["robot"] = "example:" + cfg["robot"]  # the copy sits in tmp_path
+    cfg["world"] = "example:" + cfg["world"]
+    cfg["planner"]["enable_graph"] = True
+    path = tmp_path / "gen3_graph.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    graph = CuRoboPlanner.from_config(str(path), urdf_path=urdf_level)
+    q_target = list(graph.retract_pose)
+    q_target[0] += 0.4
+    q_target[5] -= 0.3
+    pos, quat = graph.fk(q_target)
+    res = graph.plan_to_pose(pos, quat, list(graph.retract_pose))
+    assert res.success, res.error

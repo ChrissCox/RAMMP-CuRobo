@@ -1,0 +1,16 @@
+# Edit the shared pool of added boxes, including boxes from ~/add_obstacles.
+# A valid change is installed between solves. Wait for a successful reply
+# before sending a plan goal. A plan reflects the world at the time it solved.
+# ~/set_world and /reset clear the pool.
+string frame_id     # the planning frame, arm_mount on RAMMP's robots
+# True: replace the entire pool with boxes (empty clears it).
+# False: update existing added boxes in boxes and drop those in remove.
+# Scene and layer boxes cannot be edited. Names must be unique in the request.
+bool replace
+rammp_arm_interfaces/CollisionBox[] boxes
+string[] remove     # names of added boxes; only with replace false
+---
+bool success
+string message          # world summary on success; reason on refusal
+uint32 world_boxes      # count of installed boxes on success
+uint32 world_capacity   # collision_cache_obb on success

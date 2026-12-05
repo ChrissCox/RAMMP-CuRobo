@@ -11,3 +11,5 @@ dist/
 *.npz
 *.MOV
 .sim_ws/
+deps/
+bench/out/

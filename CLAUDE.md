@@ -4,7 +4,7 @@ Standalone cuRobo planning for the RAMMP Kinova Gen3 7-DoF (+ Robotiq
 2F-85): a planning SERVICE — start config + end position in, collision-free
 joint trajectory out — plus one plan-only showcase (`tour_demo`). Parts:
 `core/` (pip `rammp-curobo`, pure Python, NO ROS imports — keep it that
-way), `rammp_curobo_interfaces/` (rosidl, dependency-free by policy),
+way), `rammp_curobo_interfaces/` (rosidl, with shared arm collision boxes),
 `rammp_curobo_ros/` (ament_python node), `docker/` (the service
 containerized for other RAMMP codebases), `docs/ROBOT_DATA.md` (the
 robot-data contract), `sim/mebot_sim/` (the MEBot
@@ -33,7 +33,13 @@ Gen3 example and every RAMMP robot), joint plans included
 **This repo NEVER touches the arm** (issue #6, 2026-08-24): outside `sim/`
 there is no executor, no `/joint_states` subscription, no controller or
 controller-manager client, no gripper client, no `execute` parameter, and
-no arm-package dependency in a `package.xml`. `start_joints` is REQUIRED on
+no driver package (`kinova_arm_ros2`, a driver's own IDL such as
+`kinova_arm_interfaces`) in a `package.xml`. The one arm-side dependency is
+the shared contract `rammp_arm_interfaces` (rammp-interfaces-ros2, pinned
+in `rammp.repos`), and only for what the planner SERVES (`AddObstacles`,
+`CollisionBox`): never a client of an arm action or service
+(`ExecuteJointTrajectory`, `GoTo*`); `test_arm_interfaces_use.py` fails on
+any other name from it. `start_joints` is REQUIRED on
 both plan actions — the caller owns the robot and its state. The consumer
 is `kinova_arm_ros2`, which plans here and executes under its own gates;
 the dependency arrow points only that way. Do not add an edge back. The
@@ -79,6 +85,13 @@ plus the gripper services (2026-08-24, issue #6).
   last only until the next push. Safety geometry (the chair, the person)
   belongs in the planner config. Only an `excludable: true` layer may be
   dropped, by `ignore=`, from Python only (no IDL change).
+- Added boxes (#53, `~/update_scene`, `CuRoboPlanner.update_scene`): a
+  shared pool with `add_obstacles`, keyed by box name. `update_scene` moves
+  and removes existing added boxes or replaces the entire pool. A successful
+  `update_world` or `/reset` clears it, with reset restoring the boot scene.
+  Compose and validate the candidate world before updating cuRobo's cache.
+  Clients wait for the update reply before submitting a plan. A plan reflects
+  the collision world used during its solve.
 - ROBOT DATA IS NOT PACKAGE DATA (issue #19, generalised by the
   robot-data-outside-image branch; docs/ROBOT_DATA.md is the contract). One
   image serves any arm, base and site, so the planner config, robot file,
@@ -188,10 +201,29 @@ plus the gripper services (2026-08-24, issue #6).
 - Publish/consume ONLY the trimmed interpolated plan — result buffers are
   padded; a stale tail caused violent motion in the field. `validate.py`'s
   continuity check is the tripwire; never bypass it.
-- `enable_graph` stays FALSE on Jetson (`enable_graph_attempt=None` matters:
-  cuRobo silently auto-enables the graph after 3 failed attempts). The
-  graph planner needs torch.svd/cuSOLVER the Jetson wheels historically
-  lack; linalg is routed to magma at init.
+- The graph (PRM) planner engages only when configured: `enable_graph` (from
+  the first attempt) or `graph_fallback` (`enable_graph_attempt=1`, after a
+  failed attempt). Otherwise `enable_graph_attempt=None`, which matters:
+  cuRobo silently auto-enables the graph after 3 failed attempts, and it was
+  never warmed up then. It calls torch.svd, and on the Jetson EVERY CUDA linalg
+  op needs the image's cuSOLVER 11.7.1.2 (docker/Dockerfile): the jp6/cu126
+  torch 2.10 wheel was built against it, JetPack r36.4 ships 11.6.4.69, which
+  lacks `cusolverDnXsyevBatched_bufferSize`, and the soname match hides it from
+  ldd (found on abra, 2026-11-18). The wheel has no MAGMA: the old
+  `preferred_linalg_library("magma")` was a no-op that broke svd once cuSOLVER
+  loaded, so it is gone. `test_cuda_linear_algebra_works` is the gate.
+- Repeatability (bench/, 2026-11-18): one request used to land on a different
+  goal configuration nearly every call. IK already ranks its solutions nearest
+  the start first (base_cfg's null-space term dominates the converged pose
+  error, even at cuRobo's 0.001), so raising that weight, or weighting it per
+  joint, changed nothing; the variance is which solutions IK's 32 random seeds
+  happen to find. `num_ik_seeds: 512` + `reseed_each_plan` make it
+  repeatable with no lost plans. Trajopt keeps its 4 goals: optimising toward
+  only the nearest (`num_trajopt_seeds` 1) failed 2 of 80 pairs every time
+  (FINETUNE_TRAJOPT_FAIL at that goal), and the graph planner did not rescue
+  them. Seed counts go to MotionGenConfig at CONSTRUCTION: changing one per
+  plan replays warm-up's CUDA graphs at the wrong size and crashes the GPU
+  (illegal memory access).
 - `plan_single_js` WORKS on torch 2.10.0 (verified 2026-08-11, mismatch
   5e-7) — on older wheels it died; `joint_space_method: auto` handles both.
   The FK-pose fallback reaches the POSE but may flip joint families —
@@ -249,10 +281,25 @@ plus the gripper services (2026-08-24, issue #6).
   `arm_level.urdf` (the node's model in example mode); re-render both from
   the same model, `test_the_examples_urdf_is_the_fixtures_copy` pins them equal.
 - retract_config must stay in the bent-elbow family (arm_joint_3 ≈ π) — the
-  stock retract seeds the opposite family and every crossing plan winds.
-  It is the IK SEED, read back as `planner.retract_pose`. The planner has
+  stock retract is in the opposite family. Read back as
+  `planner.retract_pose`. It is NOT the IK seed of a plan: in cuRobo v0.7.8
+  `plan_single` seeds the goal IK from the start and uses the start as its
+  null-space target (`_solve_ik_from_solve_state`), so retract_config is
+  where warm-up starts (and the graph planner's bias node), nothing more
+  for a plan's goal. The planner has
   no home/start pose of its own: `start` is required on every plan call
   and there is no default to fall back on (issue #6).
+- A pose goal's IK branch is the caller's to steer, with PlanToPose's
+  `preferred_joints` (`plan_to_pose(..., preferred=)`, #81): the goal IK
+  takes it as its null-space target and seeds from \[preferred, start\].
+  cuRobo 0.7.8 has no argument for that, so `_ik_toward` shadows the PRIVATE
+  `MotionGen._solve_ik_from_solve_state` on the instance for that one plan;
+  `test_the_ik_method_preferred_shadows_is_still_upstreams` pins upstream's
+  method (re-derive the override if cuRobo changes). Continuous joints take
+  the 2\*pi winding nearest the start, then clamp (unwound, a start at j3
+  -178.5° vs a preferred +179° failed every plan with DT_EXCEPTION). Trajopt
+  still picks among its 4 IK goals by its own cost, and its null-space term
+  is the start's: a nudge, not a guarantee.
 - `ee_link` is `arm_tool_frame`: 0.120 m beyond the wrist flange (≈ fingertip
   midpoint). Tool corrections (spin 90°, tip 21 mm) are sim-measured and
   ship DISABLED in gen3.yaml until re-measured on the real arm.
@@ -286,7 +333,8 @@ the sim alone serves them. Keep all three.
 ```bash
 python3 -m pip install --user --no-build-isolation -e ./core   # pip quirks: see README
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-select rammp_curobo_interfaces rammp_curobo_ros
+mkdir -p deps && vcs import deps < rammp.repos   # pinned rammp_arm_interfaces
+colcon build --symlink-install --packages-select rammp_arm_interfaces rammp_curobo_interfaces rammp_curobo_ros
 RAMMP_CUROBO_GPU=1 python3 -m pytest core/tests -q   # offline + GPU smoke
 python3 -m pytest rammp_curobo_ros/test -q -p no:anyio
 ros2 run rammp_curobo_ros tour_demo      # live end-to-end plan check
