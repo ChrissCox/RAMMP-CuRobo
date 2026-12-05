@@ -8,6 +8,8 @@ world never reaches cuRobo on update. The GPU tests (test_smoke.py,
 test_model_parity.py) still prove cuRobo's side; these prove ours.
 """
 
+import contextlib
+import math
 import sys
 import types
 import xml.etree.ElementTree as ET
@@ -1046,3 +1048,291 @@ def test_a_bad_preferred_is_refused_before_curobo(cpu_planner, pref, why):
     )
     assert not res.success and res.status == "BAD_PREFERRED"
     assert why in res.error
+
+
+# ------------------------------------------- held preset (GoToPreset HOLD_LEVEL)
+@pytest.fixture
+def held(cpu_planner, monkeypatch):
+    """cpu_planner with a stub IK and plan_to_pose: `held.ik` returns the
+    configurations (controller order) put in held.answers, all successful;
+    every solve_single and plan_to_pose call is recorded."""
+    math_mod = types.ModuleType("curobo.types.math")
+    math_mod.Pose = lambda position, quaternion: types.SimpleNamespace(
+        position=position, quaternion=quaternion
+    )
+    for name in ("curobo", "curobo.types"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "curobo.types.math", math_mod)
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    monkeypatch.setattr(p, "_tensor", lambda data: np.asarray(data, dtype=float))
+    # a sideways tool (approach along +x), wherever the arm is
+    monkeypatch.setattr(
+        p,
+        "fk",
+        lambda q, quat_order="xyzw": (
+            [0.4, 0.0, 0.3],
+            [0.0, 0.7071068, 0.0, 0.7071068]
+            if quat_order == "xyzw"
+            else [0.7071068, 0.0, 0.7071068, 0.0],
+        ),
+    )
+    rec = types.SimpleNamespace(answers=[], ik=[], plans=[], events=[])
+
+    def solve_single(goal, **kw):
+        rec.ik.append(kw)
+        rec.events.append("ik")
+        k = kw["return_seeds"]
+        sols = np.zeros((k, 7))
+        ok = np.zeros(k, dtype=bool)
+        for i, q in enumerate(rec.answers[:k]):
+            sols[i], ok[i] = q, True
+        return types.SimpleNamespace(solution=_T(sols[None]), success=_T(ok[None]))
+
+    p._motion_gen = types.SimpleNamespace(
+        ik_solver=types.SimpleNamespace(solve_single=solve_single),
+        reset=lambda reset_seed: rec.events.append(("reset", reset_seed)),
+    )
+
+    def plan_to_pose(*a, **kw):
+        rec.plans.append((a, kw))
+        start = a[2] if len(a) > 2 else kw["start"]
+        end = np.asarray(kw.get("preferred", start), dtype=float)
+        traj = types.SimpleNamespace(positions=np.stack([start, end]))
+        from rammp_curobo.types import PlanResult
+
+        return PlanResult(
+            success=True,
+            joint_traj=traj,
+            timing=0.1,
+            error=None,
+            final_joints=end,
+            preferred_mismatch_rad=0.0,
+        )
+
+    monkeypatch.setattr(p, "plan_to_pose", plan_to_pose)
+    rec.planner = p
+    return rec
+
+
+def test_hold_none_takes_todays_path(held, monkeypatch):
+    p = held.planner
+
+    def held_path(*a):
+        raise AssertionError("_plan_held_preset called")
+
+    monkeypatch.setattr(p, "_plan_held_preset", held_path)
+    preset, start = list(p.retract_pose), list(p.retract_pose)
+    start[0] += 0.5
+    for kw in ({}, {"hold": None}, {"hold": 0}):
+        p.plan_to_joints(preset, start, method="fk_pose", **kw)
+    # the same plan_to_pose call each time: today's FK-pose path, no hold
+    assert len(held.plans) == 3
+    assert held.plans[0][1] == {
+        "start": start,
+        "quat_order": "wxyz",
+        "apply_tool_correction": False,
+    }
+    assert held.plans[1] == held.plans[0] and held.plans[2] == held.plans[0]
+    assert not held.ik
+
+
+@pytest.mark.parametrize("hold", [2, 9])
+def test_other_holds_are_refused(held, hold):
+    p = held.planner
+    res = p.plan_to_joints(p.retract_pose, p.retract_pose, hold=hold)
+    assert not res.success and res.status == "BAD_CONSTRAINT"
+    assert str(hold) in res.error
+    assert not held.ik and not held.plans
+
+
+def test_no_ik_answer_fails_ik_fail(held):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    res = p.plan_to_joints(p.retract_pose, p.retract_pose, hold=HOLD_LEVEL)
+    assert not res.success and res.status == "IK_FAIL"
+    assert "tilt" in res.error
+    assert len(held.ik) == 1 and not held.plans
+
+
+def test_shape_guard_refuses_past_the_limit(held):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    assert p.max_preset_shape_deg == 20.0
+    answer = list(p.retract_pose)
+    answer[1] += math.radians(25.0)
+    held.answers = [answer]
+    res = p.plan_to_joints(p.retract_pose, p.retract_pose, hold=HOLD_LEVEL)
+    assert not res.success and res.status == "PRESET_SHAPE"
+    assert "25" in res.error and "20" in res.error
+    assert not held.plans
+
+
+@pytest.mark.parametrize(
+    "reseed, events", [(True, [("reset", True), "ik"]), (False, ["ik"])]
+)
+def test_held_ik_is_reseeded_like_every_plan(held, reseed, events):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    p.reseed_each_plan = reseed
+    p.plan_to_joints(p.retract_pose, p.retract_pose, hold=HOLD_LEVEL)
+    # the reset comes before the IK call, so its answers do not depend on the last plan
+    assert held.events == events
+
+
+@pytest.mark.parametrize("seeds, k", [(None, 32), (512, 128), (16, 16)])
+def test_k_is_capped_at_the_ik_seed_count(held, seeds, k):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    p.num_ik_seeds = seeds
+    p.plan_to_joints(p.retract_pose, p.retract_pose, hold=HOLD_LEVEL)
+    assert held.ik[0]["return_seeds"] == k
+
+
+def test_held_preset_plans_held_to_the_answer_nearest_the_preset(held):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    preset = list(p.retract_pose)
+    far, near = list(preset), list(preset)
+    far[1] += math.radians(10.0)
+    near[1] += math.radians(3.0)
+    near[4] += math.radians(90.0)  # the wrist rolled to fit
+    held.answers = [far, near]
+    start = list(preset)
+    start[0] += 0.5
+    res = p.plan_to_joints(preset, start, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    ((a, kw),) = held.plans
+    assert a[0] == [0.4, 0.0, 0.3] and a[2] == start
+    assert kw["apply_tool_correction"] is False
+    assert kw["constraint"].hold == HOLD_LEVEL
+    assert kw["preferred"] == pytest.approx(near) and kw["preferred_exact"] is True
+    # IK was asked from the preset: its null-space target and seed
+    ik = held.ik[0]
+    assert ik["retract_config"] == pytest.approx(np.array([preset]))
+    assert ik["seed_config"] == pytest.approx(np.array([[preset]]))
+    assert res.goal_mismatch_rad == pytest.approx(0.0)
+    assert res.preferred_mismatch_rad is None and res.error is None
+    assert "3.0 deg" in res.note and "90.0 deg" in res.note
+
+
+def test_shape_guard_checks_where_the_plan_ends(held, monkeypatch):
+    from rammp_curobo.constraints import HOLD_LEVEL
+    from rammp_curobo.types import PlanResult
+
+    p = held.planner
+    preset = list(p.retract_pose)
+    answer, end = list(preset), list(preset)
+    answer[1] += math.radians(19.9)  # passes the goal guard
+    end[1] += math.radians(20.2)  # but the plan ends past the limit
+    held.answers = [answer]
+    traj = types.SimpleNamespace(positions=np.stack([preset, end]))
+    monkeypatch.setattr(
+        p,
+        "plan_to_pose",
+        lambda *a, **kw: PlanResult(
+            success=True,
+            joint_traj=traj,
+            timing=0.1,
+            error=None,
+            final_joints=np.asarray(end),
+            preferred_mismatch_rad=0.0,
+        ),
+    )
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert not res.success and res.status == "PRESET_SHAPE"
+    assert "ends 20.2 deg" in res.error
+
+
+@pytest.mark.parametrize("exact, zeroed", [(True, True), (False, False)])
+@pytest.mark.parametrize("raises", [False, True])
+def test_an_exact_ik_override_clears_lbfgs_best_q(
+    cpu_planner, monkeypatch, exact, zeroed, raises
+):
+    # cuRobo 0.7.8 keeps best_q across solves; an exact plan must leave none
+    # of its all-seeds-equal answer behind, even when planning raises
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    monkeypatch.setattr(p, "_tensor", lambda data: np.asarray(data, dtype=float))
+    p._torch = types.SimpleNamespace(cat=np.concatenate)
+    best_q = types.SimpleNamespace(zeroed=False)
+    best_q.zero_ = lambda: setattr(best_q, "zeroed", True)
+    mg = types.SimpleNamespace(
+        _dof=7,
+        ik_solver=types.SimpleNamespace(
+            solver=types.SimpleNamespace(
+                optimizers=[types.SimpleNamespace(best_q=best_q), object()]
+            )
+        ),
+    )
+    p._motion_gen = mg
+    with contextlib.suppress(RuntimeError):
+        with p._ik_toward(p.retract_pose, exact=exact):
+            assert hasattr(mg, "_solve_ik_from_solve_state")
+            if raises:
+                raise RuntimeError("plan_single raised")
+    assert not hasattr(mg, "_solve_ik_from_solve_state")
+    assert best_q.zeroed is zeroed
+
+
+def test_held_preset_measures_the_chain_joints_under_a_reordered_config(held):
+    # joint_names may reorder the joints; "joints 1-4" are still the chain's
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    names = list(p.joint_names)
+    names[0], names[4] = names[4], names[0]  # both continuous on the Gen3
+    p.joint_names = names
+    preset = list(p.retract_pose)
+    preset_c = p._to_curobo_order(preset)
+    j1 = names.index(p._curobo_joint_names[0])  # arm_joint_1 in controller order
+
+    far = list(preset_c)
+    far[0] += math.radians(25.0)  # IK answers come back in cuRobo order
+    held.answers = [far]
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert not res.success and res.status == "PRESET_SHAPE"
+    assert "25.0 deg" in res.error
+
+    near = list(preset_c)
+    near[0] += math.radians(3.0)
+    held.answers = [near]
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    want = list(preset)
+    want[j1] += math.radians(3.0)
+    assert held.plans[-1][1]["preferred"] == pytest.approx(want)
+    assert "arm (joints 1-4) 3.0 deg" in res.note
+
+
+def test_held_goal_mismatch_is_the_end_to_the_chosen_goal(held, monkeypatch):
+    from rammp_curobo.constraints import HOLD_LEVEL
+    from rammp_curobo.types import PlanResult
+
+    p = held.planner
+    preset = list(p.retract_pose)
+    answer = list(preset)
+    answer[4] += math.radians(90.0)  # wrist rolled: far from target_joints
+    held.answers = [answer]
+    traj = types.SimpleNamespace(positions=np.stack([preset, answer]))
+    monkeypatch.setattr(
+        p,
+        "plan_to_pose",
+        lambda *a, **kw: PlanResult(
+            success=True,
+            joint_traj=traj,
+            timing=0.1,
+            error=None,
+            final_joints=np.asarray(answer),
+            preferred_mismatch_rad=0.01,  # plan_to_pose's gap to `preferred`
+        ),
+    )
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    assert res.goal_mismatch_rad == pytest.approx(0.01)
+    assert res.preferred_mismatch_rad is None

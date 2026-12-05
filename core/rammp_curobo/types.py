@@ -73,6 +73,9 @@ class PlanResult:
     # configuration, the largest joint difference, rad (a continuous joint's
     # taken modulo 2*pi).
     preferred_mismatch_rad: Optional[float] = None
+    # plan_to_joints HOLD_LEVEL: how far the end is from the preset, arm
+    # (joints 1-4) and wrist, in degrees; for the caller's message.
+    note: Optional[str] = None
 
     @classmethod
     def failure(cls, status: str, error: str, timing: float = 0.0) -> "PlanResult":

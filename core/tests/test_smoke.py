@@ -556,6 +556,53 @@ def test_preferred_leads_the_goal_ik_and_the_start_stays_a_seed(planner, monkeyp
     assert seeds.shape == (1, 1, 7)
 
 
+def test_preferred_exact_seeds_every_ik_seed_from_preferred(planner, monkeypatch):
+    calls = _spy_ik(planner, monkeypatch)
+    ik = planner._motion_gen.ik_solver
+    spied, counts = ik.solve_any, []
+
+    def spy(*a):
+        counts.append(a[5])  # num_ik_seeds
+        return spied(*a)
+
+    monkeypatch.setattr(ik, "solve_any", spy)
+    home = list(planner.retract_pose)
+    start = list(home)
+    start[0] += 0.5  # joint 1; index 1 would collide with the bottle
+    pos, quat = planner.fk(home)
+    res = planner.plan_to_pose(pos, quat, start, preferred=home, preferred_exact=True)
+    assert res.success, res.error
+    _, seeds, _ = calls[0]
+    assert seeds.shape == (1, counts[0], 7)
+    want = planner._to_curobo_order(home)
+    assert np.abs(seeds[0] - want).max() < 1e-6
+    assert res.preferred_mismatch_rad < math.radians(1)
+
+
+def test_preferred_exact_without_preferred_is_refused(planner):
+    pos, quat = planner.fk(planner.retract_pose)
+    res = planner.plan_to_pose(
+        pos, quat, list(planner.retract_pose), preferred_exact=True
+    )
+    assert not res.success
+    assert res.status == "BAD_PREFERRED"
+
+
+def test_preferred_exact_leaves_later_plain_plans_unchanged(planner, monkeypatch):
+    # all-pinned seeds used to leave their solution in the IK optimizer's
+    # best_q, which later plain plans then returned as their IK solution
+    monkeypatch.setattr(planner, "reseed_each_plan", True)
+    home = list(planner.retract_pose)
+    start = list(np.add(home, np.radians([-60, 0, -90, 0, 0, 0, 0])))
+    pos, quat = planner.fk(home)
+    before = planner.plan_to_pose(pos, quat, start)
+    assert planner.plan_to_pose(
+        pos, quat, start, preferred=home, preferred_exact=True
+    ).success
+    after = planner.plan_to_pose(pos, quat, start)
+    assert planner._wound_distance(after.final_joints, before.final_joints) < 1e-3
+
+
 def test_preferred_picks_the_branch_the_plan_ends_on(planner, monkeypatch):
     # one plan per request, so the baseline's branch is not luck
     monkeypatch.setattr(planner, "reseed_each_plan", True)
@@ -619,6 +666,72 @@ def test_the_ik_override_goes_even_when_curobo_raises(planner, monkeypatch):
     res = planner.plan_to_pose(pos, quat, start, preferred=start)
     assert res.status == "EXCEPTION" and "injected" in res.error
     assert "_solve_ik_from_solve_state" not in vars(planner._motion_gen)
+
+
+# ------------------------------------------- held preset (GoToPreset HOLD_LEVEL)
+def _held_start(planner, offsets_deg):
+    return list(np.add(planner.retract_pose, np.radians(offsets_deg)))
+
+
+# retract with joints 1 and 3 turned: another heading and tilt than the preset's
+_HELD_START = [30, 0, -40, 0, 0, 0, 0]
+
+
+def _arm_deg(planner, q, ref):
+    from rammp_curobo.held_preset import arm_distance_deg
+
+    lo, hi = planner.joint_limits()["position"]
+    return arm_distance_deg(q, ref, hi - lo >= 2 * math.pi)
+
+
+def test_held_preset_keeps_the_tilt_and_the_shape(planner):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    preset = list(planner.retract_pose)
+    start = _held_start(planner, _HELD_START)
+    _, squat = planner.fk(start)
+    res = planner.plan_to_joints(preset, start, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    assert _arm_deg(planner, res.final_joints, preset) < 5.0
+    worst = max(_tilt(planner.fk(q)[1], squat) for q in res.joint_traj.positions)
+    assert worst < planner.constraint_tolerance_rad, "tilt %.2f deg" % math.degrees(
+        worst
+    )
+    assert res.goal_mismatch_rad < math.radians(1)
+    assert res.preferred_mismatch_rad is None
+    assert "deg" in res.note
+
+
+def test_held_preset_from_a_tilted_start_keeps_that_tilt(planner):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    preset = list(planner.retract_pose)
+    base = _held_start(planner, _HELD_START)
+    # joint 6 tips the tool ~20 deg. +20 is refused, rightly: the preset's
+    # tool position is then at best 20.3 deg from its arm shape
+    start = _held_start(planner, np.add(_HELD_START, [0, 0, 0, 0, 0, -20, 0]))
+    _, bquat = planner.fk(base)
+    _, squat = planner.fk(start)
+    assert _tilt(squat, bquat) > math.radians(15)
+    res = planner.plan_to_joints(preset, start, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    _, equat = planner.fk(res.final_joints)
+    assert _tilt(equat, squat) < math.radians(2)  # kept, not levelled
+    assert _tilt(equat, bquat) > math.radians(15)
+
+
+def test_held_preset_twice_in_a_row(planner):
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    preset = list(planner.retract_pose)
+    first = planner.plan_to_joints(
+        preset, _held_start(planner, _HELD_START), hold=HOLD_LEVEL
+    )
+    assert first.success, first.error
+    again = planner.plan_to_joints(preset, first.final_joints, hold=HOLD_LEVEL)
+    assert again.success, again.error
+    moved = np.abs(again.joint_traj.positions - first.final_joints).max()
+    assert moved < math.radians(2), "moved %.2f deg" % math.degrees(moved)
 
 
 # ------------------------------------------------------------ obstacle layers

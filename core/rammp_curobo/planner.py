@@ -36,7 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
-from rammp_curobo import blend, geometry
+from rammp_curobo import blend, geometry, held_preset
 from rammp_curobo.contract import check_robot_dir
 from rammp_curobo.config import PLANNER_DEFAULTS, load_planner_config, resolve_config
 from rammp_curobo import constraints
@@ -120,6 +120,30 @@ class CuRoboPlanner:
             )
         self.reseed_each_plan = bool(p.get("reseed_each_plan", False))
         self.graph_fallback = bool(p.get("graph_fallback", False))
+        held = PLANNER_DEFAULTS["planner"]
+        self.held_preset_ik_answers = p.get(
+            "held_preset_ik_answers", held["held_preset_ik_answers"]
+        )
+        if (
+            isinstance(self.held_preset_ik_answers, bool)
+            or not isinstance(self.held_preset_ik_answers, int)
+            or self.held_preset_ik_answers < 1
+        ):
+            raise ValueError(
+                "held_preset_ik_answers must be a positive integer, got %r"
+                % (self.held_preset_ik_answers,)
+            )
+        shape = p.get("max_preset_shape_deg", held["max_preset_shape_deg"])
+        if (
+            isinstance(shape, bool)
+            or not isinstance(shape, (int, float))
+            or not math.isfinite(shape)
+            or shape < 0
+        ):
+            raise ValueError(
+                "max_preset_shape_deg must be a finite number >= 0, got %r" % (shape,)
+            )
+        self.max_preset_shape_deg = float(shape)
         self.joint_limit_margin_rad = float(p["joint_limit_margin_rad"])
         if not self.joint_limit_margin_rad >= 0.0:
             raise ValueError(
@@ -374,6 +398,7 @@ class CuRoboPlanner:
         constraint=None,
         via=None,
         preferred=None,
+        preferred_exact=False,
     ):
         """Plan a collision-free trajectory to an end-effector pose.
 
@@ -406,8 +431,14 @@ class CuRoboPlanner:
             span 2*pi or more takes the 2*pi winding nearest the start;
             every joint is then clamped into the planning limits. The
             result's preferred_mismatch_rad says how close the end came to
-            the values given (continuous joints modulo 2*pi).
+            the values given (continuous joints modulo 2*pi). Even for a
+            configuration that solves the goal pose exactly, trajopt can end
+            on another solution of it.
             None = the start, cuRobo's own.
+        preferred_exact: for a `preferred` known to solve the goal pose:
+            EVERY goal-IK seed is `preferred`, not just the first, so all
+            of IK's solutions (trajopt's goal candidates) converge to it.
+            Requires `preferred` (else BAD_PREFERRED).
         """
         if not self._world_ready:
             return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
@@ -416,6 +447,10 @@ class CuRoboPlanner:
             self._pose_cost_kwargs(constraint, via)
         except ValueError as exc:
             return PlanResult.failure("BAD_CONSTRAINT", str(exc))
+        if preferred_exact and preferred is None:
+            return PlanResult.failure(
+                "BAD_PREFERRED", "preferred_exact needs preferred"
+            )
         if preferred is not None:
             preferred = [float(v) for v in preferred]
             if len(preferred) != len(self.joint_names):
@@ -479,7 +514,7 @@ class CuRoboPlanner:
                 # the generators AND the graph planner's roadmap, which
                 # otherwise carries over from earlier plans
                 self._motion_gen.reset(reset_seed=True)
-            with self._ik_toward(preferred):
+            with self._ik_toward(preferred, preferred_exact):
                 result = self._motion_gen.plan_single(
                     start_state, goal, self._plan_config(constraint, via)
                 )
@@ -580,10 +615,11 @@ class CuRoboPlanner:
         return float(np.abs(d).max())
 
     @contextlib.contextmanager
-    def _ik_toward(self, preferred):
+    def _ik_toward(self, preferred, exact=False):
         """For the block, plan_single's goal IK takes `preferred`
         (controller order, from _preferred_near) as its null-space target
-        and seeds from [preferred, start]. None changes nothing.
+        and seeds from [preferred, start]. None changes nothing. `exact`
+        seeds every one of the num_ik_seeds IK seeds from preferred instead.
 
         cuRobo v0.7.8 has no argument for it: the private
         MotionGen._solve_ik_from_solve_state hard-codes the start as
@@ -610,7 +646,10 @@ class CuRoboPlanner:
             partial_ik_opt,
             link_poses=None,
         ):
-            seeds = cat([target, start_state.position.view(1, dof)])
+            if exact:
+                seeds = target.repeat(solve_state.num_ik_seeds, 1)
+            else:
+                seeds = cat([target, start_state.position.view(1, dof)])
             return mg.ik_solver.solve_any(
                 solve_state.solve_type,
                 goal_pose,
@@ -628,6 +667,14 @@ class CuRoboPlanner:
             yield
         finally:
             del mg._solve_ik_from_solve_state
+            if exact:
+                # Seeds that all start at an optimum leave their solution in
+                # the IK LBFGS optimizer's best_q (only best_cost is reset
+                # per solve) and later plain plans return it as their IK
+                # solution. Zero it so an exact plan leaves no trace.
+                for opt in mg.ik_solver.solver.optimizers:
+                    if hasattr(opt, "best_q"):
+                        opt.best_q.zero_()
 
     def _reset_pose_cost_metric(self):
         from curobo.rollout.cost.pose_cost import PoseCostMetric
@@ -709,7 +756,7 @@ class CuRoboPlanner:
             )
         )
 
-    def plan_to_joints(self, q_goal, start, method=None):
+    def plan_to_joints(self, q_goal, start, method=None, hold=None):
         """Plan a collision-free trajectory to a joint configuration.
 
         method 'auto' (default): try native plan_single_js — exact joint
@@ -722,9 +769,28 @@ class CuRoboPlanner:
         it before executing anything that assumes specific joints. method
         'js': force native plan_single_js with no fallback (what 'auto'
         tries first).
+
+        hold: None or constraints.HOLD_NONE plans as above. HOLD_LEVEL
+        carries a held object to the preset q_goal without changing its
+        tilt: the tool goes to q_goal's tool position, keeping the start's
+        tilt and turned about vertical to q_goal's heading, with the arm
+        (joints 1-4) in q_goal's shape and the wrist rolled to fit, so the
+        END IS NOT q_goal (`method` does not apply). goal_mismatch_rad is
+        then the gap to the configuration it planned to, and `note` says how
+        far the end is from q_goal. Refused as PRESET_SHAPE when the arm would end more
+        than max_preset_shape_deg from q_goal's shape, IK_FAIL when the
+        position is out of reach at the start's tilt. Any other hold
+        (HOLD_FIXED included: a preset cannot keep the whole orientation)
+        is BAD_CONSTRAINT.
         """
         if not self._world_ready:
             return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
+        if hold not in (None, constraints.HOLD_NONE, constraints.HOLD_LEVEL):
+            return PlanResult.failure(
+                "BAD_CONSTRAINT",
+                "a joint goal's hold must be HOLD_NONE (0) or HOLD_LEVEL (1), "
+                "got %r" % (hold,),
+            )
         t0 = time.monotonic()
         q_goal = [float(v) for v in q_goal]
         if len(q_goal) != len(self.joint_names):
@@ -739,6 +805,8 @@ class CuRoboPlanner:
         start, err = self._clamp_to_limits(start, "start")
         if err is not None:
             return PlanResult.failure(*err)
+        if hold == constraints.HOLD_LEVEL:
+            return self._plan_held_preset(q_goal, start, t0)
         method = method or self.joint_space_method
 
         if method == "auto":
@@ -785,6 +853,101 @@ class CuRoboPlanner:
         raise ValueError(
             "joint-space method must be 'auto', 'js', or 'fk_pose', got %r" % method
         )
+
+    def _plan_held_preset(self, preset, start, t0):
+        """plan_to_joints(preset, start, hold=HOLD_LEVEL), both checked."""
+        from curobo.types.math import Pose
+
+        lo, hi = self.joint_limits()["position"]
+        continuous = hi - lo >= 2 * math.pi
+        dof = len(self.joint_names)
+        # the raw ee_link pose, as FK gives it: no tool correction
+        pos, preset_xyzw = self.fk(preset)
+        xyzw = held_preset.level_target_quat(self.fk(start)[1], preset_xyzw)
+        # IK's answers nearest the preset: it is their null-space target and
+        # seed. cuRobo returns at most one answer per seed.
+        seed = self._to_curobo_order(preset)
+        try:
+            if self.reseed_each_plan:
+                self._motion_gen.reset(reset_seed=True)
+            ik = self._motion_gen.ik_solver.solve_single(
+                Pose(
+                    position=self._tensor([pos]),
+                    quaternion=self._tensor([geometry.xyzw_to_wxyz(xyzw)]),
+                ),
+                retract_config=self._tensor([seed]),
+                seed_config=self._tensor([[seed]]),
+                return_seeds=min(self.held_preset_ik_answers, self.num_ik_seeds or 32),
+            )
+        except Exception as exc:
+            return PlanResult.failure(
+                "EXCEPTION",
+                "cuRobo IK raised: %s" % exc,
+                timing=time.monotonic() - t0,
+            )
+        sols = ik.solution.detach().cpu().numpy().reshape(-1, dof)
+        ok = ik.success.detach().cpu().numpy().reshape(-1).astype(bool)
+        # shape maths in cuRobo's cspace order (the robot file's, base to tip):
+        # joint_names may reorder the joints, but "joints 1-4" are the chain's
+        to_controller = [self._curobo_joint_names.index(n) for n in self.joint_names]
+        to_curobo = [self.joint_names.index(n) for n in self._curobo_joint_names]
+        sols = sols[ok]
+        preset_c, continuous_c = np.asarray(seed, dtype=float), continuous[to_curobo]
+        if not len(sols):
+            return PlanResult.failure(
+                "IK_FAIL",
+                "no collision-free IK answer for the preset's tool position at the "
+                "start's tilt",
+                timing=time.monotonic() - t0,
+            )
+        goal, arm_deg = held_preset.choose_goal_config(
+            sols, preset_c, continuous_c, max_deg=self.max_preset_shape_deg
+        )
+        goal = goal[to_controller]
+        if arm_deg > self.max_preset_shape_deg:
+            return PlanResult.failure(
+                "PRESET_SHAPE",
+                "at the start's tilt the preset's tool position is at best "
+                "%.1f deg from the preset's arm shape (joints 1-4; "
+                "max_preset_shape_deg %.1f)" % (arm_deg, self.max_preset_shape_deg),
+                timing=time.monotonic() - t0,
+            )
+        res = self.plan_to_pose(
+            pos,
+            xyzw,
+            start,
+            apply_tool_correction=False,
+            constraint=PoseConstraint(hold=constraints.HOLD_LEVEL),
+            preferred=goal.tolist(),
+            preferred_exact=True,
+        )
+        res.timing = time.monotonic() - t0
+        if not res.success or res.final_joints is None:
+            return res
+        # plan_to_pose measured the end to `goal`: that is this goal's gap,
+        # and the caller sent no preferred configuration
+        res.goal_mismatch_rad, res.preferred_mismatch_rad = (
+            res.preferred_mismatch_rad,
+            None,
+        )
+        end = np.asarray(res.final_joints, dtype=float)[to_curobo]
+        end_arm_deg = held_preset.arm_distance_deg(end, preset_c, continuous_c)
+        if end_arm_deg > self.max_preset_shape_deg:
+            # the guard above checked the IK goal; this is where the plan ends
+            return PlanResult.failure(
+                "PRESET_SHAPE",
+                "the held plan ends %.1f deg from the preset's arm shape "
+                "(joints 1-4; max_preset_shape_deg %.1f)"
+                % (end_arm_deg, self.max_preset_shape_deg),
+                timing=res.timing,
+            )
+        res.note = "arm (joints 1-4) %.1f deg and wrist %.1f deg from the preset" % (
+            end_arm_deg,
+            held_preset.arm_distance_deg(
+                end[4:], preset_c[4:], continuous_c[4:], arm_joints=dof - 4
+            ),
+        )
+        return res
 
     def blend_legs(
         self, legs, blend_radii, speed_scales=None, holds=None, hold_orientations=None
