@@ -71,8 +71,10 @@ def choose_goal_config(
         [arm_distance_deg(q, preset, continuous, arm_joints) for q in candidates]
     )
     near = np.flatnonzero(arm <= arm.min() + tie_deg)
-    if max_deg is not None and arm.min() <= max_deg:
-        near = near[arm[near] <= max_deg]
+    if max_deg is not None:
+        # never trade an answer within max_deg for one past it; with none
+        # within, keep the nearest so its distance is the best there is
+        near = near[arm[near] <= max(max_deg, arm.min())]
     cont = np.asarray(continuous, bool)
     best = min(near, key=lambda i: _wrapped_diff_deg(candidates[i], preset, cont).max())
     return candidates[best], float(arm[best])

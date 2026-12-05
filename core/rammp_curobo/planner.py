@@ -887,8 +887,12 @@ class CuRoboPlanner:
             )
         sols = ik.solution.detach().cpu().numpy().reshape(-1, dof)
         ok = ik.success.detach().cpu().numpy().reshape(-1).astype(bool)
+        # shape maths in cuRobo's cspace order (the robot file's, base to tip):
+        # joint_names may reorder the joints, but "joints 1-4" are the chain's
         to_controller = [self._curobo_joint_names.index(n) for n in self.joint_names]
-        sols = sols[ok][:, to_controller]
+        to_curobo = [self.joint_names.index(n) for n in self._curobo_joint_names]
+        sols = sols[ok]
+        preset_c, continuous_c = np.asarray(seed, dtype=float), continuous[to_curobo]
         if not len(sols):
             return PlanResult.failure(
                 "IK_FAIL",
@@ -897,8 +901,9 @@ class CuRoboPlanner:
                 timing=time.monotonic() - t0,
             )
         goal, arm_deg = held_preset.choose_goal_config(
-            sols, preset, continuous, max_deg=self.max_preset_shape_deg
+            sols, preset_c, continuous_c, max_deg=self.max_preset_shape_deg
         )
+        goal = goal[to_controller]
         if arm_deg > self.max_preset_shape_deg:
             return PlanResult.failure(
                 "PRESET_SHAPE",
@@ -925,8 +930,8 @@ class CuRoboPlanner:
             res.preferred_mismatch_rad,
             None,
         )
-        end = np.asarray(res.final_joints, dtype=float)
-        end_arm_deg = held_preset.arm_distance_deg(end, preset, continuous)
+        end = np.asarray(res.final_joints, dtype=float)[to_curobo]
+        end_arm_deg = held_preset.arm_distance_deg(end, preset_c, continuous_c)
         if end_arm_deg > self.max_preset_shape_deg:
             # the guard above checked the IK goal; this is where the plan ends
             return PlanResult.failure(
@@ -939,7 +944,7 @@ class CuRoboPlanner:
         res.note = "arm (joints 1-4) %.1f deg and wrist %.1f deg from the preset" % (
             end_arm_deg,
             held_preset.arm_distance_deg(
-                end[4:], preset[4:], continuous[4:], arm_joints=dof - 4
+                end[4:], preset_c[4:], continuous_c[4:], arm_joints=dof - 4
             ),
         )
         return res

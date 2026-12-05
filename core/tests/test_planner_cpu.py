@@ -1278,3 +1278,33 @@ def test_an_exact_ik_override_clears_lbfgs_best_q(
                 raise RuntimeError("plan_single raised")
     assert not hasattr(mg, "_solve_ik_from_solve_state")
     assert best_q.zeroed is zeroed
+
+
+def test_held_preset_measures_the_chain_joints_under_a_reordered_config(held):
+    # joint_names may reorder the joints; "joints 1-4" are still the chain's
+    from rammp_curobo.constraints import HOLD_LEVEL
+
+    p = held.planner
+    names = list(p.joint_names)
+    names[0], names[4] = names[4], names[0]  # both continuous on the Gen3
+    p.joint_names = names
+    preset = list(p.retract_pose)
+    preset_c = p._to_curobo_order(preset)
+    j1 = names.index(p._curobo_joint_names[0])  # arm_joint_1 in controller order
+
+    far = list(preset_c)
+    far[0] += math.radians(25.0)  # IK answers come back in cuRobo order
+    held.answers = [far]
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert not res.success and res.status == "PRESET_SHAPE"
+    assert "25.0 deg" in res.error
+
+    near = list(preset_c)
+    near[0] += math.radians(3.0)
+    held.answers = [near]
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    want = list(preset)
+    want[j1] += math.radians(3.0)
+    assert held.plans[-1][1]["preferred"] == pytest.approx(want)
+    assert "arm (joints 1-4) 3.0 deg" in res.note

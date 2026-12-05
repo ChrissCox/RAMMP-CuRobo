@@ -131,6 +131,17 @@ def test_tie_break_keeps_an_answer_within_the_limit():
     assert d == pytest.approx(19.6)
 
 
+def test_past_the_limit_reports_the_nearest_answer():
+    preset = np.zeros(7)
+    a = preset.copy()
+    a[1], a[4] = math.radians(20.4), math.radians(90.0)
+    b = preset.copy()
+    b[1] = math.radians(21.0)  # nearer overall, but farther on the arm
+    q, d = choose_goal_config(np.stack([a, b]), preset, CONT, max_deg=20.0)
+    assert np.array_equal(q, a)
+    assert d == pytest.approx(20.4)
+
+
 def test_winding_is_ignored():
     preset = np.zeros(7)
     preset[0] = math.radians(29)
