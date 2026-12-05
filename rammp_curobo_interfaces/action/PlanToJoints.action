@@ -4,6 +4,8 @@
 # with an automatic FK-pose fallback; goal_mismatch_rad reports how far the
 # achieved joints landed from the request — near 0 on the native path, check
 # it before acting on anything that assumes exact joints on the fallback.
+# With hold=HOLD_LEVEL it is measured to the configuration the planner chose,
+# not to target_joints (see `hold` below).
 # Planning only — nothing moves, and this planner never touches the arm.
 float64[] target_joints
 # REQUIRED: the configuration the plan starts from (rad, the planner's joint_names).

@@ -32,9 +32,10 @@ class _Planner:
     joint_names = JOINTS
     world_boxes = []
 
-    def __init__(self, note=None):
+    def __init__(self, note=None, mismatch=None):
         self.calls = []
         self.note = note
+        self.mismatch = mismatch
 
     def plan_to_joints(self, target, **kwargs):
         self.calls.append(kwargs)
@@ -46,6 +47,7 @@ class _Planner:
             error=None,
             status="OK",
             note=self.note,
+            goal_mismatch_rad=self.mismatch,
         )
 
 
@@ -63,13 +65,13 @@ class _Handle:
         self.outcome = "aborted"
 
 
-def _node(tmp_path, note=None):
+def _node(tmp_path, note=None, mismatch=None):
     logger = types.SimpleNamespace(
         warning=lambda _: None, info=lambda _: None, error=lambda _: None
     )
     node = types.SimpleNamespace(
         plan_log=str(tmp_path / "plan_log.jsonl"),
-        planner=_Planner(note),
+        planner=_Planner(note, mismatch),
         get_logger=lambda: logger,
         example_mode=False,
         _plan_lock=threading.Lock(),
@@ -120,3 +122,11 @@ def test_note_is_appended_to_the_message(tmp_path):
         node, _Handle(PlanToJoints.Goal.HOLD_LEVEL)
     )
     assert "arm 3.0 deg, wrist 12.0 deg from the preset" in res.message
+
+
+def test_held_mismatch_reaches_the_result(tmp_path):
+    # a held plan's gap to the configuration the planner chose, passed through
+    node = _node(tmp_path, mismatch=0.01)
+    handle = _Handle(PlanToJoints.Goal.HOLD_LEVEL)
+    res = RammpCuroboNode._plan_to_joints_cb(node, handle)
+    assert res.success and res.goal_mismatch_rad == pytest.approx(0.01)

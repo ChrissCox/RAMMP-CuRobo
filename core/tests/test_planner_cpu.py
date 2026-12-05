@@ -1308,3 +1308,31 @@ def test_held_preset_measures_the_chain_joints_under_a_reordered_config(held):
     want[j1] += math.radians(3.0)
     assert held.plans[-1][1]["preferred"] == pytest.approx(want)
     assert "arm (joints 1-4) 3.0 deg" in res.note
+
+
+def test_held_goal_mismatch_is_the_end_to_the_chosen_goal(held, monkeypatch):
+    from rammp_curobo.constraints import HOLD_LEVEL
+    from rammp_curobo.types import PlanResult
+
+    p = held.planner
+    preset = list(p.retract_pose)
+    answer = list(preset)
+    answer[4] += math.radians(90.0)  # wrist rolled: far from target_joints
+    held.answers = [answer]
+    traj = types.SimpleNamespace(positions=np.stack([preset, answer]))
+    monkeypatch.setattr(
+        p,
+        "plan_to_pose",
+        lambda *a, **kw: PlanResult(
+            success=True,
+            joint_traj=traj,
+            timing=0.1,
+            error=None,
+            final_joints=np.asarray(answer),
+            preferred_mismatch_rad=0.01,  # plan_to_pose's gap to `preferred`
+        ),
+    )
+    res = p.plan_to_joints(preset, preset, hold=HOLD_LEVEL)
+    assert res.success, res.error
+    assert res.goal_mismatch_rad == pytest.approx(0.01)
+    assert res.preferred_mismatch_rad is None
